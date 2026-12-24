@@ -20,17 +20,19 @@ use std::{
 /// Where the profile of a process goes when nobody wants it.
 pub const NOWHERE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
+/// Runs the tests of a program, or only lists them with their labels.
+///
 /// Ends well even when a test failed, or cargo would add an error of its own for each program.
 /// What this writes down says which tests failed.
-pub fn program(folder: &Path, program: &str, args: &[String]) -> Result<ExitCode, String> {
+pub fn program(folder: &Path, program: &str, args: &[String], list_only: bool) -> Result<ExitCode, String> {
     let (threads, args) = threads(args);
-    let tests = list(program, &args)?;
+    let mine = folder.join(std::process::id().to_string());
+    fs::create_dir_all(&mine).map_err(|why| format!("{}: {why}", mine.display()))?;
+    let (tests, labels) = list(program, &args, &mine.join("labels"))?;
     let whole = tests.is_none();
     let tests = tests.unwrap_or_else(|| vec![String::new()]);
     let kept: Vec<_> = args.iter().filter(|arg| arg.ends_with("ignored")).cloned().collect();
 
-    let mine = folder.join(std::process::id().to_string());
-    fs::create_dir_all(&mine).map_err(|why| format!("{}: {why}", mine.display()))?;
     let names = Mutex::new(HashMap::new());
     let lines = Mutex::new(vec![String::new(); tests.len()]);
     let next = AtomicUsize::new(0);
@@ -41,13 +43,17 @@ pub fn program(folder: &Path, program: &str, args: &[String]) -> Result<ExitCode
             scope.spawn(|| loop {
                 let at = next.fetch_add(1, Ordering::Relaxed);
                 let Some(test) = tests.get(at) else { break };
+                if list_only {
+                    lines.lock().unwrap()[at] = written(test, "listed", &labels, &BTreeSet::new());
+                    continue;
+                }
                 let mut command = command(program);
                 if whole {
                     command.args(&args);
                 } else {
                     command.args(&kept).args(["--exact", test]);
                 }
-                match one(&mut command, &mine.join(at.to_string()), test, &names) {
+                match one(&mut command, &mine.join(at.to_string()), test, &labels, &names) {
                     Ok(line) => lines.lock().unwrap()[at] = line,
                     Err(why) => *problem.lock().unwrap() = Some(why),
                 }
@@ -73,34 +79,48 @@ pub fn program(folder: &Path, program: &str, args: &[String]) -> Result<ExitCode
     Ok(ExitCode::SUCCESS)
 }
 
-// The program's tests, or None when it doesn't answer the way Rust's own test programs do.
-fn list(program: &str, args: &[String]) -> Result<Option<Vec<String>>, String> {
+// What stands above the tests of a program: the test, `L` for a function or `R` for a reason, that
+// function or reason, and the place.
+type Labels = Vec<[String; 4]>;
+
+// The program's tests and their labels. There is None for the tests when it doesn't answer the way
+// Rust's own test programs do.
+fn list(program: &str, args: &[String], file: &Path) -> Result<(Option<Vec<String>>, Labels), String> {
     let out = command(program)
         .args(args)
         .args(["--list", "--format", "terse"])
         .env("LLVM_PROFILE_FILE", NOWHERE)
+        .env("PLUCK_LABELS", file)
         .output()
         .map_err(|why| format!("{program}: {why}"))?;
+    let label = |line: &str| {
+        let mut parts = line.splitn(4, '\t').map(String::from);
+        // The first part of a test's name is its crate, which the program leaves out.
+        let test = parts.next()?.split_once("::")?.1.to_string();
+        Some([test, parts.next()?, parts.next()?, parts.next()?])
+    };
+    let labels = fs::read_to_string(file).unwrap_or_default().lines().filter_map(label).collect();
+
     let text = String::from_utf8_lossy(&out.stdout);
     let usual = |line: &str| line.ends_with(": test") || line.ends_with(": benchmark");
     if !out.status.success() || !text.lines().all(usual) {
-        return Ok(None);
+        return Ok((None, labels));
     }
-    Ok(Some(text.lines().filter_map(|line| line.strip_suffix(": test")).map(String::from).collect()))
+    let tests = text.lines().filter_map(|line| line.strip_suffix(": test")).map(String::from);
+    Ok((Some(tests.collect()), labels))
 }
 
 fn one(
     command: &mut Command,
     files: &Path,
     test: &str,
+    labels: &Labels,
     names: &Mutex<HashMap<[u8; 16], Names>>,
 ) -> Result<String, String> {
     fs::create_dir_all(files).map_err(|why| why.to_string())?;
-    let labels = files.join("labels");
     let out = command
         // One file for each process, since a test may start the project's own programs.
         .env("LLVM_PROFILE_FILE", files.join("%p.profraw"))
-        .env("PLUCK_LABELS", &labels)
         .output()
         .map_err(|why| why.to_string())?;
 
@@ -123,12 +143,7 @@ fn one(
     }
 
     let result = result(&out);
-    let mut text = format!("T\t{test}\t{result}\n");
-    for label in fs::read_to_string(&labels).unwrap_or_default().lines() {
-        let (name, place) = label.split_once('\t').unwrap_or((label, ""));
-        let name = plain(name);
-        text += &format!("L\t{name}\t{place}\t{}\n", ran.contains(&name));
-    }
+    let mut text = written(test, result, labels, &ran);
     text.extend(ran.iter().map(|name| format!("C\t{name}\n")));
     if result == "failed" {
         let (said, warned) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -136,6 +151,20 @@ fn one(
     }
     fs::remove_dir_all(files).map_err(|why| why.to_string())?;
     Ok(text)
+}
+
+// A program that is no test program of Rust's own is one test, with all the labels in it.
+fn written(test: &str, result: &str, labels: &Labels, ran: &BTreeSet<String>) -> String {
+    let mut text = format!("T\t{test}\t{result}\n");
+    for [_, kind, what, place] in labels.iter().filter(|[of, ..]| test.is_empty() || of == test) {
+        if kind == "R" {
+            text += &format!("R\t{what}\n");
+        } else {
+            let name = plain(what);
+            text += &format!("L\t{name}\t{place}\t{}\n", ran.contains(&name));
+        }
+    }
+    text
 }
 
 fn result(out: &Output) -> &'static str {
@@ -150,7 +179,7 @@ fn result(out: &Output) -> &'static str {
 // What cargo-pluck told cargo is not for a test that starts cargo itself.
 fn command(program: &str) -> Command {
     let mut command = Command::new(program);
-    command.env_remove("RUSTC_WORKSPACE_WRAPPER").env_remove(crate::FOLDER);
+    command.env_remove("RUSTC_WORKSPACE_WRAPPER").env_remove(crate::cargo::FOLDER);
     command
 }
 
