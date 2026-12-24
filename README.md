@@ -84,7 +84,7 @@ Before you write a test for a function:
 6. Run `cargo pluck` to check the labels.
 ```
 
-Run `cargo pluck check` in CI to [refuse new tests](#refuse-new-tests-with-no-label) that ignore those instructions.
+Instructions are easy to skip, so let `cargo pluck check` [refuse new tests](#refuse-new-tests-with-no-label) that ignore them.
 
 ## Label a test
 
@@ -109,6 +109,8 @@ It doesn't matter how the test gets there. A call from another thread counts, an
 ### Choose the function to name
 
 Name the function that makes the decision the test is about, not the one that leads to it, and not one that only passes its input along. Ask whether the test would fail if that function were wrong. Pluck can't answer that for you, because all of those functions run.
+
+Go by what the test's name promises. If that label then fails, look at the test before you change the label: it may pass without ever reaching the function it is named after.
 
 The decision is often made in a private function. A unit test can name it, as in `#[checks(super::rounded)]`.
 
@@ -229,11 +231,15 @@ In a workspace, a function that no test calls in one crate may be called by anot
 cargo pluck check --write-old-tests
 ```
 
-From then on, run the check locally and in CI:
+From then on, run the check:
 
 ```sh
 cargo pluck check
 ```
+
+You don't need a new tool to make sure that it runs. Put it beside `cargo clippy`, wherever you run that already: in CI, in a git hook, or among the commands your AI agent runs before it hands its work in. It compiles the tests the way `cargo test` does, so it adds little to a place that runs them anyway.
+
+It can make sure that a label is there, and `cargo pluck` that the function runs. Neither can tell whether it is the best function to name, so have a reviewer read the labels.
 
 Duplicate tests are easier to spot when every test for a function is in the same file. Add `--one-file` to enforce that too:
 

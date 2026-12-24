@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 "Dulcimer"
 
-The first version.
+The first version. Its number and name are those of the [Pluck for Elixir](https://github.com/kyroco/pluck) that it matches.
 
 - `#[checks(cart::total)]` names the function a test checks, and `cargo pluck` fails the test if that function never runs.
 - `#[unlabeled("reason")]` says why a test names no function.
