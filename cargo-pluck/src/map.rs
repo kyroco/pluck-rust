@@ -4,7 +4,7 @@ use crate::name::home;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 #[derive(Default)]
@@ -13,13 +13,29 @@ pub struct Test {
     pub file: String,
     pub result: String,
     pub labels: Vec<Label>,
+    /// Why it names no function.
+    pub reason: Option<String>,
     pub calls: BTreeSet<String>,
+}
+
+impl Test {
+    /// Nobody has said what it checks, nor why it names nothing.
+    pub fn is_bare(&self) -> bool {
+        self.labels.is_empty() && self.reason.is_none()
+    }
 }
 
 pub struct Label {
     pub function: String,
+    /// The file and the line.
     pub place: String,
     pub ran: bool,
+}
+
+impl Label {
+    pub fn file(&self) -> &str {
+        self.place.rsplit_once(':').map_or(&self.place, |(file, _)| file)
+    }
 }
 
 #[derive(Default)]
@@ -28,8 +44,9 @@ pub struct Map {
     pub functions: BTreeSet<String>,
 }
 
-/// The crates of the project, and the source file of each target by its package's folder.
+/// The project's folder and crates, and the source file of each target by its package's folder.
 pub struct Project {
+    pub root: PathBuf,
     pub crates: BTreeSet<String>,
     pub files: BTreeMap<(String, String), String>,
 }
@@ -63,6 +80,7 @@ impl Map {
                         place: place.into(),
                         ran: ran == "true",
                     }),
+                    ["R", reason] => map.tests.last_mut().unwrap().reason = Some(reason.into()),
                     ["C", name] if ours(name) => {
                         map.tests.last_mut().unwrap().calls.insert(name.into());
                     }

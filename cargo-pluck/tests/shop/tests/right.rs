@@ -1,4 +1,6 @@
-use pluck_rust::checks;
+#![forbid(unsafe_code)]
+
+use pluck_rust::{checks, unlabeled};
 use shop::{cart, checkout, dearest, Basket, Weigh};
 
 #[checks(cart::total)]
@@ -38,3 +40,11 @@ fn methods_and_generics() -> Result<(), String> {
 #[test]
 #[ignore]
 fn not_now() {}
+
+#[unlabeled("writes a file, and calls no function")]
+#[test]
+fn leaves_a_trace() {
+    if let Some(file) = std::env::var_os("LEAVE_A_TRACE") {
+        std::fs::write(file, "").unwrap();
+    }
+}

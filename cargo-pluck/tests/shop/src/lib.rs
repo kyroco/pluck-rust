@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod cart {
     pub fn total(prices: &[u32]) -> u32 {
         prices.iter().map(|price| rounded(*price)).sum()

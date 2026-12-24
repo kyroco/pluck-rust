@@ -1,38 +1,37 @@
 //! `cargo pluck` runs a project's tests and shows which function each one runs.
 
+mod cargo;
+mod labels;
 mod map;
 mod name;
 mod record;
 mod run;
 
-use map::{Map, Project, Test};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    env,
-    fmt::Write as _,
-    fs,
-    path::{Path, PathBuf},
-    process::{Command, ExitCode},
-};
+use cargo::{LIST, RUN};
+use map::{Map, Test};
+use std::{env, fmt::Write as _, fs, path::Path, process::ExitCode};
 
-/// Set for the programs cargo starts, which are this one in its two other roles.
-pub const FOLDER: &str = "PLUCK_FOLDER";
-const RUN: &str = "__run";
 const SHOWN: usize = 5;
 const USAGE: &str = "\
 cargo pluck                      run the tests, and fail one that never runs the function it names
-cargo pluck itall                map every function to the tests that call it
-cargo pluck callers cart::total  list the tests that call a function
+cargo pluck tests cart::total    list the tests labeled for a function, a type or a module
+cargo pluck tests                show the functions with the most tests, and the tests with no label
+cargo pluck callers cart::total  run the tests, and list those that call a function
+cargo pluck itall                run the tests, and map every function to the tests that call it
+cargo pluck check                refuse new tests with neither a label nor a reason
+    --one-file                   and those that are not in one file with their function's other tests
+    --write-old-tests            write down the tests you have now, which it then leaves alone
 
+`tests` and `check` run none of the tests.
 Everything after that goes to cargo test, such as -p shop, or -- total";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    let done = match (env::var_os(FOLDER), args.split_first()) {
-        (Some(folder), Some((run, args))) if run == RUN && !args.is_empty() => {
-            run::program(Path::new(&folder), &args[0], &args[1..])
+    let done = match (env::var_os(cargo::FOLDER), args.split_first()) {
+        (Some(folder), Some((role, args))) if (role == RUN || role == LIST) && !args.is_empty() => {
+            run::program(Path::new(&folder), &args[0], &args[1..], role == LIST)
         }
-        (Some(_), Some((rustc, args))) if rustc != "pluck" => compile(rustc, args),
+        (Some(_), Some((rustc, args))) if rustc != "pluck" => cargo::compile(rustc, args),
         (_, Some((pluck, args))) if pluck == "pluck" => pluck_tests(args),
         _ => pluck_tests(&args),
     };
@@ -42,87 +41,83 @@ fn main() -> ExitCode {
     })
 }
 
-// Cargo compiles the project's own crates through this, and not the ones they depend on.
-fn compile(rustc: &str, args: &[String]) -> Result<ExitCode, String> {
-    let status = Command::new(rustc)
-        .args(args)
-        .args(["-Cinstrument-coverage", "-Cllvm-args=-enable-name-compression=false"])
-        .status()
-        .map_err(|why| format!("{rustc}: {why}"))?;
-    Ok(if status.success() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
-}
-
 fn pluck_tests(args: &[String]) -> Result<ExitCode, String> {
-    let (what, asked, args) = match args {
+    let (what, rest) = match args {
         [help, ..] if ["--help", "-h", "help"].contains(&help.as_str()) => {
             println!("{USAGE}");
             return Ok(ExitCode::SUCCESS);
         }
-        [itall, rest @ ..] if itall == "itall" => ("itall", "", rest),
-        [callers, asked, rest @ ..] if callers == "callers" && !asked.starts_with('-') => {
-            ("callers", asked.as_str(), rest)
-        }
-        [first, ..] if !first.starts_with('-') => {
-            return Err(format!("this can't be read: {first}\n\n{USAGE}"));
-        }
-        rest => ("test", "", rest),
+        [first, rest @ ..] if !first.starts_with('-') => (first.as_str(), rest),
+        rest => ("", rest),
     };
-
-    let (project, target, build) = project()?;
-    let (folder, run) = (target.join("pluck"), target.join("pluck").join("run"));
-    if run.exists() {
-        fs::remove_dir_all(&run).map_err(|why| format!("{}: {why}", run.display()))?;
-    }
-    fs::create_dir_all(&run).map_err(|why| format!("{}: {why}", run.display()))?;
-
-    let me = env::current_exe().map_err(|why| why.to_string())?;
-    let picked = args.iter().take_while(|arg| *arg != "--").any(|arg| {
-        let picks = ["--lib", "--bin", "--bins", "--test", "--tests", "--example", "--examples"];
-        picks.contains(&arg.split('=').next().unwrap_or(arg))
-    });
-    let status = cargo()
-        .arg("--config")
-        .arg(format!("target.'cfg(all())'.runner = [{:?}, {RUN:?}]", me.to_string_lossy()))
-        .args(["test", "--no-fail-fast"])
-        // Examples in the documentation are compiled apart, without the counters.
-        .args((!picked).then_some("--tests"))
-        .args(args)
-        .env("RUSTC_WORKSPACE_WRAPPER", &me)
-        .env(FOLDER, &run)
-        .env("LLVM_PROFILE_FILE", run::NOWHERE)
-        // The programs that count go here, or they would take the place of the project's own.
-        // What the project depends on is shared, so it isn't compiled again.
-        .env("CARGO_TARGET_DIR", folder.join("programs"))
-        .env("CARGO_BUILD_BUILD_DIR", build)
-        .status()
-        .map_err(|why| format!("cargo: {why}"))?;
-
-    let map = Map::read(&run, &project)?;
-    let wrong = wrong(&map);
-    let failed = map.tests.iter().filter(|test| test.result == "failed").count();
-    // Cargo has said why already, such as code that doesn't compile.
-    if !status.success() {
-        return Ok(ExitCode::FAILURE);
-    }
-    if map.tests.is_empty() {
-        return Err("no test ran".into());
-    }
-    print!("{wrong}");
-    match what {
-        "itall" => itall(&map, &folder)?,
-        "callers" => callers(&map, asked)?,
-        _ => {
+    match (what, rest) {
+        ("", _) => count_calls(rest, |cargo::Found { map, .. }| {
+            let failed = map.tests.iter().filter(|test| test.result == "failed").count();
             let labeled = map.tests.iter().filter(|test| !test.labels.is_empty()).count();
             println!("\n{}, {failed} failed, {labeled} labeled", count(map.tests.len(), "test"));
+            Ok(())
+        }),
+        ("itall", _) => count_calls(rest, itall),
+        ("callers", [asked, rest @ ..]) if !asked.starts_with('-') => {
+            count_calls(rest, |found| callers(&found.map, asked))
         }
+        ("tests", [asked, rest @ ..]) if !asked.starts_with('-') => {
+            print!("{}", labels::of(&list(rest)?.map, asked));
+            Ok(ExitCode::SUCCESS)
+        }
+        ("tests", _) => {
+            let found = list(rest)?;
+            print!("{}", labels::all(&found.map, &found.root, &found.folder)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        ("check", _) => check(rest),
+        _ => Err(format!("this can't be read: {}\n\n{USAGE}", args.join(" "))),
     }
-    Ok(if failed == 0 && wrong.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+fn check(args: &[String]) -> Result<ExitCode, String> {
+    let mine = |arg: &&String| ["--one-file", "--write-old-tests"].contains(&arg.as_str());
+    let asked = |option: &str| args.iter().any(|arg| arg == option);
+    let found = list(&args.iter().filter(|arg| !mine(arg)).cloned().collect::<Vec<_>>())?;
+    if asked("--write-old-tests") {
+        print!("{}", labels::write_old_tests(&found.map, &found.root)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    let (good, said) = labels::check(&found.map, &found.root, asked("--one-file"));
+    print!("{said}");
+    Ok(if good { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+fn list(args: &[String]) -> Result<cargo::Found, String> {
+    let found = cargo::list(args)?;
+    if found.good {
+        Ok(found)
+    } else {
+        Err("the tests could not be listed, see above".into())
+    }
+}
+
+// Runs the tests, says which labels are wrong, and shows what was asked for.
+fn count_calls(
+    args: &[String],
+    show: impl Fn(&cargo::Found) -> Result<(), String>,
+) -> Result<ExitCode, String> {
+    let found = cargo::count(args)?;
+    if !found.good {
+        return Ok(ExitCode::FAILURE);
+    }
+    let wrong = wrong(&found.map);
+    print!("{wrong}");
+    show(&found)?;
+    let good = wrong.is_empty() && found.map.tests.iter().all(|test| test.result != "failed");
+    Ok(if good { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
 fn wrong(map: &Map) -> String {
     let mut out = String::new();
     for test in &map.tests {
-        for label in test.labels.iter().filter(|label| !label.ran) {
+        // A test that was left out ran nothing.
+        for label in test.labels.iter().filter(|label| !label.ran && test.result != "ignored") {
             let why = match map.functions.contains(&label.function) {
                 true => "never ran it",
                 false => "cargo pluck can't follow that one: it follows only this project's own functions",
@@ -137,7 +132,7 @@ fn wrong(map: &Map) -> String {
     out
 }
 
-fn itall(map: &Map, folder: &Path) -> Result<(), String> {
+fn itall(cargo::Found { map, root, folder, .. }: &cargo::Found) -> Result<(), String> {
     let (callers, same) = (map.callers(), map.same());
     let uncalled: Vec<&str> =
         map.functions.iter().map(String::as_str).filter(|name| !callers.contains_key(name)).collect();
@@ -188,7 +183,10 @@ fn itall(map: &Map, folder: &Path) -> Result<(), String> {
     if same.len() > SHOWN {
         println!("  and {} more groups", same.len() - SHOWN);
     }
-    println!("\nThe whole map, with one function and one test on each line: {}", file.display());
+    println!(
+        "\nThe whole map, with one function and one test on each line: {}",
+        file.strip_prefix(root).unwrap_or(&file).display()
+    );
     Ok(())
 }
 
@@ -213,39 +211,4 @@ fn line(test: &Test, function: &str) -> String {
 
 fn count(number: usize, what: &str) -> String {
     format!("{number} {what}{}", if number == 1 { "" } else { "s" })
-}
-
-fn cargo() -> Command {
-    Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-}
-
-// The project, and the folders where cargo puts finished programs and everything else it builds.
-fn project() -> Result<(Project, PathBuf, PathBuf), String> {
-    let out = cargo()
-        .args(["metadata", "--no-deps", "--format-version", "1"])
-        .output()
-        .map_err(|why| format!("cargo: {why}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    let data: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|why| why.to_string())?;
-    let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_string();
-    let root = PathBuf::from(text(&data["workspace_root"]));
-    let (mut crates, mut files) = (BTreeSet::new(), BTreeMap::new());
-    for package in data["packages"].as_array().into_iter().flatten() {
-        let manifest = PathBuf::from(text(&package["manifest_path"]));
-        let folder = manifest.parent().unwrap_or(&root).to_string_lossy().into_owned();
-        for target in package["targets"].as_array().into_iter().flatten() {
-            let name = text(&target["name"]).replace('-', "_");
-            let source = PathBuf::from(text(&target["src_path"]));
-            let source = source.strip_prefix(&root).unwrap_or(&source).to_string_lossy().into_owned();
-            let kind = text(&target["kind"][0]);
-            if !matches!(kind.as_str(), "test" | "bench" | "example" | "custom-build") {
-                crates.insert(name.clone());
-            }
-            files.entry((folder.clone(), name)).or_insert(source);
-        }
-    }
-    let folder = |name: &str| PathBuf::from(text(&data[name]));
-    Ok((Project { crates, files }, folder("target_directory"), folder("build_directory")))
 }
