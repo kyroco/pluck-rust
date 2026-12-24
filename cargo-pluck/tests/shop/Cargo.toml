@@ -1,0 +1,9 @@
+[package]
+name = "shop"
+version = "0.1.0"
+edition = "2021"
+
+[dev-dependencies]
+pluck-rust = { path = "../../../pluck-rust" }
+
+[workspace]

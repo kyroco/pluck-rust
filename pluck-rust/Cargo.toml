@@ -1,0 +1,10 @@
+[package]
+name = "pluck-rust"
+description = "A test names the function it checks, and cargo pluck fails it if that function never runs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+proc-macro = true

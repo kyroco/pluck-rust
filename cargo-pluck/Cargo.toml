@@ -1,0 +1,15 @@
+[package]
+name = "cargo-pluck"
+description = "Shows which tests check which function, and fails a test that never runs the function it names."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+md5 = "0.8"
+rustc-demangle = "0.1"
+serde_json = "1"
+
+[dev-dependencies]
+pluck-rust = { path = "../pluck-rust" }

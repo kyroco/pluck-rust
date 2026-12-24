@@ -1,0 +1,40 @@
+use pluck_rust::checks;
+use shop::{cart, checkout, dearest, Basket, Weigh};
+
+#[checks(cart::total)]
+#[test]
+fn an_empty_cart_costs_nothing() {
+    assert_eq!(cart::total(&[]), 0);
+}
+
+#[checks(cart::total)]
+#[test]
+fn another_thread_counts() {
+    std::thread::spawn(|| cart::total(&[1])).join().unwrap();
+}
+
+#[test]
+fn the_receipt_says_what_you_paid() {
+    assert_eq!(checkout::receipt(&[1, 2]), "You paid 3");
+}
+
+#[checks(checkout::receipt)]
+#[test]
+fn the_shops_own_program_counts() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_shop")).output().unwrap();
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "You paid 3\n");
+}
+
+#[checks(Basket::add, <Basket as Weigh>::weight, Basket::heavy, dearest::<u32>)]
+#[test]
+fn methods_and_generics() -> Result<(), String> {
+    let mut basket = Basket(vec![]);
+    basket.add(5);
+    assert!(!basket.heavy());
+    dearest(&basket.0).map(|_| ()).ok_or("empty".into())
+}
+
+#[checks(checkout::refund)]
+#[test]
+#[ignore]
+fn not_now() {}
