@@ -91,6 +91,14 @@ fn split(word: &str) -> (&str, Option<&str>) {
     }
 }
 
+// A build says itself which packages it had, unless these are all.
+fn with(packages: &[String], build: &str) -> Vec<String> {
+    let options = Options::read(build.split_whitespace());
+    let says = options.workspace || !options.packages.is_empty();
+    let build = build.split_whitespace().map(String::from);
+    packages.iter().filter(|_| !says).cloned().chain(build).collect()
+}
+
 impl Project {
     /// How a run with these options built the tests of the package in this folder.
     pub fn build(&self, folder: &Path, asked: &[String]) -> String {
@@ -101,9 +109,8 @@ impl Project {
             options.packages.extend(self.here(options.manifest.as_deref()));
         }
         if !self.has_features(folder) {
-            let usual = self.usual.is_empty() || self.usual.contains(folder);
-            let packages = (!usual).then(|| self.packages[folder].name.clone()).into_iter().collect();
-            options = Options { packages, other: options.other, ..Options::default() };
+            let plain = self.plain(folder);
+            options = Options { other: options.other, ..Options::read([plain.as_str()]) };
         }
         options.write()
     }
@@ -124,25 +131,43 @@ impl Project {
         (!whole).then(|| package.name.clone())
     }
 
-    /// The options that give this build of the package in this folder again.
+    /// The options that give this build of the package in this folder again. A package without features
+    /// runs alone, which is quicker.
     pub fn again(&self, folder: &Path, build: &str) -> Vec<String> {
-        let options = Options::read(build.split_whitespace());
-        let mut words = vec![];
-        if !options.workspace && options.packages.is_empty() {
-            if self.has_features(folder) {
-                words.extend(self.every_crate.iter().cloned());
-            } else {
-                words.extend(["-p".into(), self.packages[folder].id.clone()]);
-            }
+        if self.has_features(folder) {
+            return self.again_with_all(build);
         }
-        words.extend(build.split_whitespace().map(String::from));
-        words
+        let alone = ["-p".into(), self.packages[folder].id.clone()];
+        with(&alone, build)
+    }
+
+    /// The same with every package that was there. It can matter to one without features too: cargo
+    /// also shares those of the crates that they depend on.
+    pub fn again_with_all(&self, build: &str) -> Vec<String> {
+        with(&self.every_crate, build)
+    }
+
+    /// The manifest to run these options from. Some projects have cargo turn on the features of that
+    /// package only.
+    pub fn manifest<'a>(&self, words: impl IntoIterator<Item = &'a str>) -> PathBuf {
+        let asked = Options::read(words).packages;
+        let one = self.packages.iter().find(|(_, one)| asked.len() == 1 && asked.contains(&one.name));
+        one.map_or(&self.root, |(folder, _)| folder).join("Cargo.toml")
     }
 
     // Cargo shares the features of the packages that it builds together. Where there are none, it
-    // makes no difference which these were.
+    // makes no difference to the tests which these were.
     fn has_features(&self, folder: &Path) -> bool {
         self.with_what_it_needs(folder).iter().any(|folder| !self.packages[folder].features.is_empty())
+    }
+
+    /// How a plain run builds the package in this folder.
+    pub fn plain(&self, folder: &Path) -> String {
+        if self.usual.is_empty() || self.usual.contains(folder) {
+            String::new()
+        } else {
+            format!("--package={}", self.packages[folder].name)
+        }
     }
 
     /// Whether the project still has the packages and the features of this build.

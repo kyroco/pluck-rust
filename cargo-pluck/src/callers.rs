@@ -51,7 +51,13 @@ pub fn from_map(project: &Project, asked: &str) -> Result<ExitCode, String> {
         known = Some(found.map.functions);
     }
     for ((build, options), files) in &runs {
-        if keep(cargo::count_again(project, options, files)?, build)?.is_none() {
+        let mut found = cargo::count_again(project, options, files)?;
+        let all = project.again_with_all(build);
+        if !found.good && *options != all && project.packages.len() > 1 {
+            eprintln!("\nThe same with all the crates that it was mapped with:");
+            found = cargo::count_again(project, &all, files)?;
+        }
+        if keep(found, build)?.is_none() {
             if !build.is_empty() {
                 eprintln!(
                     "\nThese ran with the options that they were mapped with: {build}\nIf those no longer \
@@ -147,11 +153,18 @@ fn answer(project: &Project, function: &str, lines: &Lines, prints: &BTreeMap<St
     };
     // A plain build may have tests that no other has.
     let other = builds(&|file, line| {
-        is_usual(&project.programs[file]) && line.builds.keys().all(|build| !build.is_empty())
+        let program = &project.programs[file];
+        is_usual(program) && !line.builds.contains_key(&project.plain(&program.folder))
     });
     // These are not in a plain build at all.
     let needing = project.programs.iter().filter(|(file, program)| {
-        program.most() > 0 && !is_usual(program) && lines.get(*file).is_none_or(|line| line.tests.is_empty())
+        // One that ran may have no tests.
+        let ran = lines.get(*file).is_some_and(|line| {
+            let mut builds = line.builds.keys().map(|build| build.split_whitespace());
+            !line.tests.is_empty()
+                || builds.any(|build| program.usual(&project.enabled(&program.folder, build)) > 0)
+        });
+        program.most() > 0 && !is_usual(program) && !ran
     });
     let needing: Vec<_> = needing.map(|(file, _)| file.as_str()).collect();
     let current = match (doubts.is_empty(), other.is_empty() && needing.is_empty()) {
@@ -166,7 +179,13 @@ fn answer(project: &Project, function: &str, lines: &Lines, prints: &BTreeMap<St
             doubts.push(format!("Some tests were mapped with {stale}, so run it with that too."));
         }
     } else if !other.is_empty() {
-        let more = format!("{all} adds what a plain build has.");
+        let plain = match project.usual.is_empty() {
+            true => all,
+            false => {
+                "`cargo pluck itall` at the top of the project, or `-p` with a crate that it leaves out,"
+            }
+        };
+        let more = format!("{plain} adds what a plain build has.");
         doubts.push(format!("Some test files were mapped only with {other}. {more}"));
     }
 

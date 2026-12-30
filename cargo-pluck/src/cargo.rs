@@ -62,14 +62,20 @@ struct Pick {
 }
 
 impl Pick {
-    // What to tell cargo to test this one alone. Cargo refuses the name of one that lacks a feature,
-    // and is content with all of its kind.
-    fn arg(&self, on: &BTreeSet<String>) -> String {
+    // What to tell cargo to test all of its kind. The name of one that lacks a feature it refuses.
+    fn kind(&self) -> String {
         match self.kind.as_str() {
             "lib" => "--lib".into(),
-            "bench" if !self.features.is_subset(on) => "--benches".into(),
-            kind if !self.features.is_subset(on) => format!("--{kind}s"),
-            kind => format!("--{kind}={}", self.name),
+            "bench" => "--benches".into(),
+            kind => format!("--{kind}s"),
+        }
+    }
+
+    fn name(&self) -> String {
+        if self.kind == "lib" {
+            self.kind()
+        } else {
+            format!("--{}={}", self.kind, self.name)
         }
     }
 }
@@ -129,14 +135,22 @@ pub fn count_all(project: &Project) -> Result<Found, String> {
 
 /// The same for some test files, which may have no tests left, built again as they were.
 pub fn count_again(project: &Project, options: &[String], files: &BTreeSet<&str>) -> Result<Found, String> {
-    let manifest = project.root.join("Cargo.toml").to_string_lossy().into_owned();
-    let mut args = vec!["--manifest-path".into(), manifest];
+    let words = || options.iter().map(String::as_str);
+    let mut args = vec!["--manifest-path".into(), project.manifest(words()).to_string_lossy().into_owned()];
     args.extend(options.iter().cloned());
+    let wanted: Vec<_> = files.iter().map(|file| &project.programs[*file]).collect();
+    // Another package that is built with these may have a test of the same name.
+    let mut refused = BTreeSet::new();
+    for program in project.programs.values() {
+        let on = project.enabled(&program.folder, words());
+        let lacking = program.picks.iter().filter(|pick| !pick.features.is_subset(&on));
+        refused.extend(lacking.map(Pick::name));
+    }
     let (mut picks, mut only) = (BTreeSet::new(), String::new());
-    for program in files.iter().map(|file| &project.programs[*file]) {
-        let on = project.enabled(&program.folder, options.iter().map(String::as_str));
+    for program in wanted {
         for pick in &program.picks {
-            picks.insert(pick.arg(&on));
+            let name = pick.name();
+            picks.insert(if refused.contains(&name) { pick.kind() } else { name });
             only += &format!("{}\t{}\n", program.folder.display(), pick.name.replace('-', "_"));
         }
     }
