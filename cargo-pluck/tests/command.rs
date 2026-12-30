@@ -503,7 +503,18 @@ fn refuses_new_tests() {
     });
     git(&["add", "tests/wrong.rs"], "");
     git(&["commit", "-qm", "wrong"], "2021-01-01T12:00:00Z");
+    // OSS-31 S2, and then S1.
     first(pluck(&["check", "--one-file"]).1);
+    in_a_shallow_clone(|| {
+        let (good, said) = pluck(&["check", "--one-file"]);
+        assert!(!good && !said.contains("It belongs there."), "{said}");
+        for one in ["shop::checkout::refund", "\n    tests/right.rs\n", "\n    tests/wrong.rs\n"] {
+            assert!(said.contains(one), "{said}");
+        }
+        assert!(said.contains("git fetch --unshallow"), "{said}");
+        // It needs no history to see that a label is missing.
+        assert!(said.contains(bare), "{said}");
+    });
 
     let (good, said) = pluck(&["check", "--write-old-tests"]);
     assert!(good && said.contains("Tests written to pluck_old_tests.txt: 11."), "{said}");
