@@ -265,8 +265,9 @@ fn answers_from_the_map() {
         ("members = [\"bank\"]", "members = [\"bank\", \"other\"]\ndefault-members = [\".\"]");
     change("Cargo.toml", members, fewer);
     fs::remove_file(MAP).unwrap();
-    let (_, said) = pluck(&["callers", "checkout::refund"]);
+    let (_, said) = pluck(&["callers", "refund"]);
     assert!(said.contains("\n1 test calls shop::checkout::refund.\n"), "{said}");
+    assert!(said.contains("\nThere may be another refund that no test calls."), "{said}");
     assert!(said.contains(" may call it too: bank/src/lib.rs, other/src/lib.rs.\n"), "{said}");
     assert!(!said.contains("--workspace"), "{said}");
     let (good, said) = pluck(&["callers", "other::far"]);
