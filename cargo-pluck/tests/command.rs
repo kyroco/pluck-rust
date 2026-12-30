@@ -208,11 +208,16 @@ fn answers_from_the_map() {
     let slow = "#[cfg(feature = \"slow\")]\n#[test]\nfn waits() {\n    checkout::cancel();\n}\n\n";
     change("tests/wrong.rs", "#[checks(checkout::refund)]", &format!("{slow}#[checks(checkout::refund)]"));
     pluck(&["itall", "--test", "wrong", "--features", "slow"]);
-    let waits = "\n1 test calls shop::checkout::cancel. The map is current.\n  tests/wrong.rs waits\n";
+    let waits = "\n1 test calls shop::checkout::cancel. The map is current";
     change("tests/wrong.rs", "fn waits()", "// Changed.\nfn waits()");
     let (_, said) = pluck(&["callers", "checkout::cancel"]);
-    assert!(said.contains(waits), "{said}");
+    assert!(said.contains(waits) && said.contains("\n  tests/wrong.rs waits\n"), "{said}");
     assert_eq!(started(&said), ["tests/wrong.rs"], "{said}");
+    // A plain build may have tests that this one hasn't.
+    assert!(
+        said.contains("\nSome test files were mapped only with `--package=shop --features=slow`."),
+        "{said}"
+    );
 
     // A run without the feature says nothing about it.
     change("tests/wrong.rs", "// Changed.\n", "");
@@ -227,7 +232,41 @@ fn answers_from_the_map() {
     change("tests/wrong.rs", slow, "");
     let (_, said) = pluck(&["callers", "checkout::cancel"]);
     assert!(said.contains("\n0 tests call shop::checkout::cancel. The map is current.\n"), "{said}");
+    change("tests/wrong.rs", "#[checks(checkout::refund)]", &format!("{slow}#[checks(checkout::refund)]"));
+    change("Cargo.toml", "slow = []", "default = [\"slow\"]\nslow = []");
+    pluck(&["itall", "--workspace"]);
+    change("Cargo.toml", "default = [\"slow\"]\n", "");
+    let (_, said) = pluck(&["callers", "checkout::cancel"]);
+    assert!(said.contains("\n0 tests call shop::checkout::cancel. The map is current.\n"), "{said}");
+    change("tests/wrong.rs", slow, "");
     change("Cargo.toml", "[features]\nslow = []\n\n", "");
+
+    // Cargo shares the features of the crates that it builds together.
+    let (plain, extra) = ("{ path = \"bank\" }", "{ path = \"bank\", features = [\"extra\"] }");
+    change("Cargo.toml", plain, extra);
+    change("bank/Cargo.toml", "till = []", "till = []\nextra = []");
+    let closes =
+        "    #[cfg(feature = \"extra\")]\n    #[test]\n    fn closes() {\n        super::open(0);\n    }\n\n";
+    let takes = "    #[test]\n    fn takes_no_more";
+    change("bank/src/lib.rs", takes, &format!("{closes}{takes}"));
+    pluck(&["itall", "--workspace"]);
+    change("bank/src/lib.rs", "fn closes()", "// Changed.\n    fn closes()");
+    let (_, said) = pluck(&["callers", "bank::open"]);
+    assert!(said.contains("\n  bank/src/lib.rs tests::closes\n"), "{said}");
+    change("bank/src/lib.rs", "// Changed.\n    ", "");
+    change("bank/src/lib.rs", closes, "");
+    change("bank/Cargo.toml", "\nextra = []", "");
+    change("Cargo.toml", extra, plain);
+
+    // Options that no longer work are named, since they came from the map.
+    change("Cargo.toml", "[workspace]", "[profile.ci]\ninherits = \"dev\"\n\n[workspace]");
+    pluck(&["itall", "--test", "wrong", "--profile", "ci"]);
+    change("Cargo.toml", "[profile.ci]\ninherits = \"dev\"\n\n", "");
+    change("tests/wrong.rs", "fn pays_back()", "// Changed.\nfn pays_back()");
+    let (good, said) = pluck(&["callers", "checkout::refund"]);
+    assert!(!good && said.contains("--profile=ci") && said.contains("remove"), "{said}");
+    change("tests/wrong.rs", "// Changed.\n", "");
+    fs::remove_file(MAP).unwrap();
     let (_, said) = pluck(&["callers", "checkout::refund"]);
     assert!(said.contains(&refunds.replace("wrong.rs refunds", "wrong.rs pays_back")), "{said}");
 
