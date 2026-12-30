@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- New: a saved map of what each test calls, in `target/pluck/map.jsonl`, with one line of JSON for each test file. It stays between runs, and has the format that Pluck for Elixir uses.
+- `cargo pluck callers` answers from the map. It runs only the test files that call the function and changed since, or whose code did, and it names other test files that may call the function by now. With no map yet it runs all the tests, as before, and saves one.
+- `cargo pluck itall` with some of the tests changes only their part of the map. It used to replace the whole map.
+
 ## 0.4.0 "Dulcimer"
 
 The first version. Its number and name are those of the [Pluck for Elixir](https://github.com/kyroco/pluck) that it matches.

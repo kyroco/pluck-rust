@@ -21,6 +21,7 @@ This is the Rust sibling of [Pluck for Elixir](https://github.com/kyroco/pluck).
 - [See where repeats hide](#see-where-repeats-hide)
 - [Find the tests that call a function](#find-the-tests-that-call-a-function)
 - [Map every function to its tests](#map-every-function-to-its-tests)
+  - [The saved map](#the-saved-map)
 - [Refuse new tests with no label](#refuse-new-tests-with-no-label)
 - [How it works](#how-it-works)
 - [Limits](#limits)
@@ -46,7 +47,7 @@ fn an_empty_cart_costs_nothing() {
 | Run the tests, and fail one that never runs the function it names | `cargo pluck` |
 | List the tests that check a function | `cargo pluck tests cart::total` |
 | See which functions have the most tests | `cargo pluck tests` |
-| List every test that calls a function, labeled or not | `cargo pluck callers cart::total` |
+| List every test that calls a function, labeled or not, from a saved map | `cargo pluck callers cart::total` |
 | Map every function in the project to the tests that call it | `cargo pluck itall` |
 | Refuse new tests with no label or reason | `cargo pluck check` |
 
@@ -183,21 +184,38 @@ Many tests for one function can be right, so read them before you remove one. Th
 
 ## Find the tests that call a function
 
-`cargo pluck callers` runs your tests and lists the ones that call a function, labeled or not. It needs no changes to the tests, so it works on an existing project from the first day:
+`cargo pluck callers` lists the tests that call a function, labeled or not. It needs no changes to the tests, so it works on an existing project from the first day:
 
 ```sh
-cargo pluck callers cart::total --test right
+cargo pluck callers cart::total
 ```
 
 ```text
-Tests that call shop::cart::total: 4
+5 tests call shop::cart::total. The map is current.
   tests/right.rs an_empty_cart_costs_nothing (labeled)
   tests/right.rs another_thread_counts (labeled)
   tests/right.rs the_receipt_says_what_you_paid
   tests/right.rs the_shops_own_program_counts
+  tests/wrong.rs never_refunds
 ```
 
-The last two never mention `cart::total`. One calls `checkout::receipt`, and the other starts the shop's own program.
+Two of the tests in `tests/right.rs` never mention `cart::total`. One calls `checkout::receipt`, and the other starts the shop's own program.
+
+The answer comes from [the saved map](#the-saved-map). The first time there is no map, so all the tests run and it is saved. After that, only the test files that call the function and are out of date run again. A file is out of date when it changed, or when code that its tests can run did.
+
+A test file that didn't call the function may do so since you changed it. It isn't run, and it is named:
+
+```text
+2 tests call shop::checkout::receipt.
+  tests/right.rs the_receipt_says_what_you_paid
+  tests/right.rs the_shops_own_program_counts (labeled)
+
+1 other test file changed since the map was saved and may call it too: tests/wrong.rs.
+
+`cargo pluck itall` brings the whole map up to date.
+```
+
+To run the tests each time, and only some of them, say which: `cargo pluck callers cart::total --test right`. That neither reads the map nor changes it.
 
 ## Map every function to its tests
 
@@ -206,7 +224,7 @@ cargo pluck itall
 ```
 
 ```text
-cargo pluck mapped 10 functions and 11 tests.
+cargo pluck mapped 12 functions and 11 tests.
 
 Functions that no test in this run calls: 1
   shop::checkout::cancel
@@ -222,6 +240,31 @@ The whole map, with one function and one test on each line: target/pluck/itall.t
 Both lists are places to look, and not verdicts. An agent can search the file with the whole map.
 
 In a workspace, a function that no test calls in one crate may be called by another crate's tests, so map the whole workspace before you believe it.
+
+### The saved map
+
+The map stays between runs, in `target/pluck/map.jsonl`. Your build folder isn't in git, so neither is the map. A run of some tests changes only their part of it, so you can keep it up to date a few files at a time:
+
+```sh
+cargo pluck itall --test right
+```
+
+It has one line of JSON for each test file, in the format that Pluck for Elixir uses too, so a tool can read it. This is one line, folded here:
+
+```json
+{"file":"tests/wrong.rs","fingerprint":"ffe5619edef81bd4","setup_all":[],
+ "labels":{"never_refunds":["shop::checkout::refund"],"refunds":["shop::checkout::refund"]},
+ "tests":{"never_refunds":["shop::cart::rounded","shop::cart::total"],"refunds":["shop::checkout::refund"]}}
+```
+
+- `file` is the test program's own file. The unit tests of a library are all under its `src/lib.rs`, whatever file they are in.
+- `fingerprint` changes when the test file does, or code that its tests can run. It is empty when only some of the file's tests have run.
+- `tests` has the functions that each test calls, in every crate of the project, and `labels` those that it names.
+- `setup_all` is always empty. Rust has no such thing: what tests share, such as a `LazyLock`, runs again for each test that needs it, and counts for that test.
+
+The code that a test can run is its own crate, and your project's crates that this one depends on. A change to any `.rs` file in them makes the test file out of date, even a comment. So does a change to a file that tests share, such as `tests/common/mod.rs`. A change to anything else, such as a setting, a template, SQL or a new version of a dependency, doesn't show.
+
+Plain `cargo test` doesn't touch the map. `cargo pluck itall` runs what `cargo test` would, and updates that part of it. In a workspace, add `--workspace` for all of it.
 
 ## Refuse new tests with no label
 
@@ -259,7 +302,7 @@ A test is identified by its test program and its name. An old test that is renam
 
 ## How it works
 
-`cargo pluck` starts each of your test programs through itself. Everything after a command goes to `cargo test`, such as `-p shop`, or `-- total` for the tests with that word in their name.
+`cargo pluck` starts each of your test programs through itself. Everything after a command, and after the function that `callers` or `tests` looks for, goes to `cargo test`, such as `-p shop`, or `-- total` for the tests with that word in their name.
 
 - **Labels:** a label adds a small function to the test program, which Rust runs when the program starts. It writes the label down when `cargo pluck` asks for it, and does nothing otherwise. That is how the labels can be read without running a test.
 - **Calls:** `cargo pluck`, `callers` and `itall` compile your own crates with `-Cinstrument-coverage`, which makes a program count the functions it runs. The crates you depend on are left as they are, so they aren't compiled again. Each test runs in a process of its own, so what ran can only have run for that test.
@@ -272,6 +315,7 @@ A label proves that a test runs the function. It doesn't prove that the test che
 
 - Plain `cargo test` only checks that the function exists. Run `cargo pluck` to check the labels.
 - Only your project's own functions can be followed and mapped.
+- The map holds one build of your project. A test that needs `--features` is in it when you ran `cargo pluck itall` with them, and `callers` runs without them.
 - A label names a function, and not the values it was called with.
 - A test in `tests/` can't name a function of a program, because Rust doesn't let it see one. It can name those of a library.
 - A process that is killed or aborts writes nothing down, so what it ran doesn't count.

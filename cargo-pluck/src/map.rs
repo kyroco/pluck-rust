@@ -1,10 +1,10 @@
 //! What a run found: the functions of the project, and the tests that call each one.
 
-use crate::name::home;
+use crate::{cargo::Project, name::home};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 #[derive(Default)]
@@ -42,18 +42,15 @@ impl Label {
 pub struct Map {
     pub tests: Vec<Test>,
     pub functions: BTreeSet<String>,
-}
-
-/// The project's folder and crates, and the source file of each target by its package's folder.
-pub struct Project {
-    pub root: PathBuf,
-    pub crates: BTreeSet<String>,
-    pub files: BTreeMap<(String, String), String>,
+    /// The file of each test program that ran, and whether some of its tests were left out because
+    /// of what `cargo test` was asked for.
+    pub programs: BTreeMap<String, bool>,
 }
 
 impl Map {
     pub fn read(folder: &Path, project: &Project) -> Result<Self, String> {
         let mut map = Map::default();
+        let mut started: BTreeMap<String, usize> = BTreeMap::new();
         let ours = |name: &str| project.crates.contains(home(name)) && !in_tests(name);
         for file in fs::read_dir(folder).map_err(|why| why.to_string())?.flatten() {
             // A folder is what a program left behind that stopped with an error of its own.
@@ -68,6 +65,11 @@ impl Map {
                     ["P", package, target] => {
                         let key = (package.to_string(), target.replace('-', "_"));
                         source = project.files.get(&key).cloned().unwrap_or_else(|| target.to_string());
+                        map.programs.entry(source.clone()).or_default();
+                        *started.entry(source.clone()).or_default() += 1;
+                    }
+                    ["S"] => {
+                        map.programs.insert(source.clone(), true);
                     }
                     ["T", name, result] => map.tests.push(Test {
                         name: name.into(),
@@ -90,6 +92,10 @@ impl Map {
                     _ => {}
                 }
             }
+        }
+        // `--lib` leaves out the tests of a program with the library's name.
+        for (file, left_out) in &mut map.programs {
+            *left_out |= project.programs.get(file).is_some_and(|program| started[file] < program.usual);
         }
         map.tests.sort_by(|a, b| (&a.file, &a.name).cmp(&(&b.file, &b.name)));
         Ok(map)
@@ -125,13 +131,13 @@ impl Map {
         same.sort_by_key(|(functions, tests)| (usize::MAX - functions.len(), usize::MAX - tests.len()));
         same
     }
+}
 
-    /// The functions someone means by a whole name or by the end of one.
-    pub fn named(&self, asked: &str) -> Vec<&str> {
-        let end = format!("::{asked}");
-        let functions = self.functions.iter().map(String::as_str);
-        functions.filter(|name| *name == asked || name.ends_with(&end)).collect()
-    }
+/// The functions someone means by a whole name or by the end of one.
+pub fn named<'a>(functions: impl IntoIterator<Item = &'a String>, asked: &str) -> BTreeSet<&'a str> {
+    let end = format!("::{asked}");
+    let functions = functions.into_iter().map(String::as_str);
+    functions.filter(|name| *name == asked || name.ends_with(&end)).collect()
 }
 
 // A helper beside the tests is no function of the project.

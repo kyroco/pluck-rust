@@ -1,33 +1,40 @@
 //! `cargo pluck` runs a project's tests and shows which function each one runs.
 
+mod callers;
 mod cargo;
 mod labels;
 mod map;
 mod name;
 mod record;
 mod run;
+mod saved;
 
-use cargo::{LIST, RUN};
+use cargo::{Found, Project, LIST, NAMES, RUN};
 use map::{Map, Test};
-use std::{env, fmt::Write as _, fs, path::Path, process::ExitCode};
+use std::{collections::BTreeSet, env, fmt::Write as _, fs, path::Path, process::ExitCode};
 
 const SHOWN: usize = 5;
 const USAGE: &str = "\
 cargo pluck                      run the tests, and fail one that never runs the function it names
 cargo pluck tests cart::total    list the tests labeled for a function, a type or a module
 cargo pluck tests                show the functions with the most tests, and the tests with no label
-cargo pluck callers cart::total  run the tests, and list those that call a function
-cargo pluck itall                run the tests, and map every function to the tests that call it
+cargo pluck callers cart::total  list the tests that call a function, from the saved map, and run
+                                 those of them that are out of date
+cargo pluck itall                run the tests, and save the map of which functions each one calls
 cargo pluck check                refuse new tests with neither a label nor a reason
     --one-file                   and those that are not in one file with their function's other tests
     --write-old-tests            write down the tests you have now, which it then leaves alone
 
-`tests` and `check` run none of the tests.
+`tests` and `check` run none of the tests, and `callers` runs them all when it has no map or when
+something comes after the function.
 Everything after that goes to cargo test, such as -p shop, or -- total";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let done = match (env::var_os(cargo::FOLDER), args.split_first()) {
+        (Some(folder), Some((role, args))) if role == NAMES && !args.is_empty() => {
+            run::names(Path::new(&folder), &args[0])
+        }
         (Some(folder), Some((role, args))) if (role == RUN || role == LIST) && !args.is_empty() => {
             run::program(Path::new(&folder), &args[0], &args[1..], role == LIST)
         }
@@ -50,48 +57,55 @@ fn pluck_tests(args: &[String]) -> Result<ExitCode, String> {
         [first, rest @ ..] if !first.starts_with('-') => (first.as_str(), rest),
         rest => ("", rest),
     };
+    let project = &cargo::project()?;
     match (what, rest) {
-        ("", _) => count_calls(rest, |cargo::Found { map, .. }| {
+        ("", _) => count_calls(project, rest, |map| {
             let failed = map.tests.iter().filter(|test| test.result == "failed").count();
             let labeled = map.tests.iter().filter(|test| !test.labels.is_empty()).count();
             println!("\n{}, {failed} failed, {labeled} labeled", count(map.tests.len(), "test"));
             Ok(())
         }),
-        ("itall", _) => count_calls(rest, itall),
+        ("itall", _) => {
+            let prints = saved::fingerprints(project);
+            count_calls(project, rest, |map| {
+                saved::save(project, map, &prints)?;
+                itall(project, map)
+            })
+        }
+        ("callers", [asked]) if !asked.starts_with('-') => callers::from_map(project, asked),
         ("callers", [asked, rest @ ..]) if !asked.starts_with('-') => {
-            count_calls(rest, |found| callers(&found.map, asked))
+            count_calls(project, rest, |map| callers(map, asked))
         }
         ("tests", [asked, rest @ ..]) if !asked.starts_with('-') => {
-            print!("{}", labels::of(&list(rest)?.map, asked));
+            print!("{}", labels::of(&list(project, rest)?, asked));
             Ok(ExitCode::SUCCESS)
         }
         ("tests", _) => {
-            let found = list(rest)?;
-            print!("{}", labels::all(&found.map, &found.root, &found.folder)?);
+            print!("{}", labels::all(&list(project, rest)?, &project.root, &project.folder)?);
             Ok(ExitCode::SUCCESS)
         }
-        ("check", _) => check(rest),
+        ("check", _) => check(project, rest),
         _ => Err(format!("this can't be read: {}\n\n{USAGE}", args.join(" "))),
     }
 }
 
-fn check(args: &[String]) -> Result<ExitCode, String> {
+fn check(project: &Project, args: &[String]) -> Result<ExitCode, String> {
     let mine = |arg: &&String| ["--one-file", "--write-old-tests"].contains(&arg.as_str());
     let asked = |option: &str| args.iter().any(|arg| arg == option);
-    let found = list(&args.iter().filter(|arg| !mine(arg)).cloned().collect::<Vec<_>>())?;
+    let map = list(project, &args.iter().filter(|arg| !mine(arg)).cloned().collect::<Vec<_>>())?;
     if asked("--write-old-tests") {
-        print!("{}", labels::write_old_tests(&found.map, &found.root)?);
+        print!("{}", labels::write_old_tests(&map, &project.root)?);
         return Ok(ExitCode::SUCCESS);
     }
-    let (good, said) = labels::check(&found.map, &found.root, asked("--one-file"));
+    let (good, said) = labels::check(&map, &project.root, asked("--one-file"));
     print!("{said}");
     Ok(if good { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
-fn list(args: &[String]) -> Result<cargo::Found, String> {
-    let found = cargo::list(args)?;
-    if found.good {
-        Ok(found)
+fn list(project: &Project, args: &[String]) -> Result<Map, String> {
+    let Found { map, good } = cargo::list(project, args)?;
+    if good {
+        Ok(map)
     } else {
         Err("the tests could not be listed, see above".into())
     }
@@ -99,17 +113,18 @@ fn list(args: &[String]) -> Result<cargo::Found, String> {
 
 // Runs the tests, says which labels are wrong, and shows what was asked for.
 fn count_calls(
+    project: &Project,
     args: &[String],
-    show: impl Fn(&cargo::Found) -> Result<(), String>,
+    show: impl Fn(&Map) -> Result<(), String>,
 ) -> Result<ExitCode, String> {
-    let found = cargo::count(args)?;
-    if !found.good {
+    let Found { map, good } = cargo::count(project, args)?;
+    if !good {
         return Ok(ExitCode::FAILURE);
     }
-    let wrong = wrong(&found.map);
+    let wrong = wrong(&map);
     print!("{wrong}");
-    show(&found)?;
-    let good = wrong.is_empty() && found.map.tests.iter().all(|test| test.result != "failed");
+    show(&map)?;
+    let good = wrong.is_empty() && map.tests.iter().all(|test| test.result != "failed");
     Ok(if good { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
@@ -132,7 +147,7 @@ fn wrong(map: &Map) -> String {
     out
 }
 
-fn itall(cargo::Found { map, root, folder, .. }: &cargo::Found) -> Result<(), String> {
+fn itall(project: &Project, map: &Map) -> Result<(), String> {
     let (callers, same) = (map.callers(), map.same());
     let uncalled: Vec<&str> =
         map.functions.iter().map(String::as_str).filter(|name| !callers.contains_key(name)).collect();
@@ -156,16 +171,18 @@ fn itall(cargo::Found { map, root, folder, .. }: &cargo::Found) -> Result<(), St
     };
 
     let mut whole = String::from("Each function and a test that calls it\n");
-    for (function, tests) in &callers {
-        for test in tests {
-            let _ = writeln!(whole, "  {function}  {}", line(test, function));
+    let lines = saved::read(project);
+    let called: BTreeSet<_> = lines.values().flat_map(saved::Line::functions).collect();
+    for function in called {
+        for test in saved::tests(&lines, function) {
+            let _ = writeln!(whole, "  {function}  {test}");
         }
     }
     let _ = writeln!(whole, "\n{none}");
     uncalled.iter().for_each(|name| whole += &format!("  {name}\n"));
     let _ = writeln!(whole, "\n{alike}");
     same.iter().for_each(|one| whole += &group(one, usize::MAX));
-    let file = folder.join("itall.txt");
+    let file = project.folder.join("itall.txt");
     fs::write(&file, whole).map_err(|why| format!("{}: {why}", file.display()))?;
 
     println!(
@@ -185,13 +202,13 @@ fn itall(cargo::Found { map, root, folder, .. }: &cargo::Found) -> Result<(), St
     }
     println!(
         "\nThe whole map, with one function and one test on each line: {}",
-        file.strip_prefix(root).unwrap_or(&file).display()
+        file.strip_prefix(&project.root).unwrap_or(&file).display()
     );
     Ok(())
 }
 
 fn callers(map: &Map, asked: &str) -> Result<(), String> {
-    let functions = map.named(asked);
+    let functions = map::named(&map.functions, asked);
     if functions.is_empty() {
         return Err(format!("this project has no function {asked}"));
     }
@@ -206,7 +223,7 @@ fn callers(map: &Map, asked: &str) -> Result<(), String> {
 
 fn line(test: &Test, function: &str) -> String {
     let labeled = test.labels.iter().any(|label| label.function == function);
-    format!("{} {}{}", test.file, test.name, if labeled { " (labeled)" } else { "" })
+    saved::shown(&test.file, &test.name, labeled)
 }
 
 fn count(number: usize, what: &str) -> String {

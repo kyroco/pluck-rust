@@ -30,6 +30,9 @@ pub fn program(folder: &Path, program: &str, args: &[String], list_only: bool) -
     fs::create_dir_all(&mine).map_err(|why| format!("{}: {why}", mine.display()))?;
     let (tests, labels) = list(program, &args, &mine.join("labels"))?;
     let whole = tests.is_none();
+    let some = !args.is_empty()
+        && !list_only
+        && (whole || list(program, &[], &mine.join("every"))?.0.as_ref() != tests.as_ref());
     let tests = tests.unwrap_or_else(|| vec![String::new()]);
     let kept: Vec<_> = args.iter().filter(|arg| arg.ends_with("ignored")).cloned().collect();
 
@@ -64,18 +67,31 @@ pub fn program(folder: &Path, program: &str, args: &[String], list_only: bool) -
         return Err(why);
     }
 
-    let known: BTreeSet<String> = names
-        .into_inner()
-        .unwrap()
-        .into_values()
-        .flat_map(|names: Names| names.into_values().map(|name| plain(&name)))
-        .collect();
     let package = env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
     let mut out = format!("P\t{package}\t{}\n", target(program));
+    if some {
+        out += "S\n";
+    }
     out.extend(lines.into_inner().unwrap());
+    done(&mine, out, names)
+}
+
+/// Writes down the functions that a program holds, and runs none of its tests.
+pub fn names(folder: &Path, program: &str) -> Result<ExitCode, String> {
+    let mine = folder.join(std::process::id().to_string());
+    fs::create_dir_all(&mine).map_err(|why| format!("{}: {why}", mine.display()))?;
+    let names = Mutex::new(HashMap::new());
+    one(command(program).arg("--list"), &mine.join("list"), "", &vec![], &names)?;
+    done(&mine, String::new(), names)
+}
+
+fn done(mine: &Path, mut out: String, names: Mutex<HashMap<[u8; 16], Names>>) -> Result<ExitCode, String> {
+    let names = names.into_inner().unwrap().into_values();
+    let known: BTreeSet<String> =
+        names.flat_map(|names| names.into_values().map(|name| plain(&name))).collect();
     out.extend(known.iter().map(|name| format!("N\t{name}\n")));
     fs::write(mine.with_extension("txt"), out).map_err(|why| why.to_string())?;
-    fs::remove_dir_all(&mine).map_err(|why| why.to_string())?;
+    fs::remove_dir_all(mine).map_err(|why| why.to_string())?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -124,6 +140,20 @@ fn one(
         .output()
         .map_err(|why| why.to_string())?;
 
+    let ran = ran(files, names)?;
+    let result = result(&out);
+    let mut text = written(test, result, labels, &ran);
+    text.extend(ran.iter().map(|name| format!("C\t{name}\n")));
+    if result == "failed" {
+        let (said, warned) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        println!("\n---- {test} ----\n{said}{warned}");
+    }
+    fs::remove_dir_all(files).map_err(|why| why.to_string())?;
+    Ok(text)
+}
+
+// What the processes ran that left a profile in this folder.
+fn ran(files: &Path, names: &Mutex<HashMap<[u8; 16], Names>>) -> Result<BTreeSet<String>, String> {
     let mut ran = BTreeSet::new();
     for file in fs::read_dir(files).map_err(|why| why.to_string())?.flatten() {
         if file.path().extension().is_some_and(|end| end == "profraw") {
@@ -141,16 +171,7 @@ fn one(
             ran.extend(record.ran().iter().filter_map(|hash| names[&key].get(hash)).map(|name| plain(name)));
         }
     }
-
-    let result = result(&out);
-    let mut text = written(test, result, labels, &ran);
-    text.extend(ran.iter().map(|name| format!("C\t{name}\n")));
-    if result == "failed" {
-        let (said, warned) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        println!("\n---- {test} ----\n{said}{warned}");
-    }
-    fs::remove_dir_all(files).map_err(|why| why.to_string())?;
-    Ok(text)
+    Ok(ran)
 }
 
 // A program that is no test program of Rust's own is one test, with all the labels in it.
