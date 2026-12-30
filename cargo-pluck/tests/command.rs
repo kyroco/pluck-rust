@@ -284,6 +284,26 @@ fn answers_from_the_map() {
     change("bank/Cargo.toml", "\nextra = []", "");
     change("Cargo.toml", extra, plain);
 
+    // With the older resolver, cargo uses these options for the package that it is started for.
+    change("Cargo.toml", "[workspace]\n", "[workspace]\nresolver = \"1\"\n");
+    change("bank/Cargo.toml", "till = []", "default = [\"extra\"]\nextra = []\ntill = []");
+    change("bank/src/lib.rs", takes, &format!("{closes}{takes}"));
+    for (asked, left) in [
+        (vec!["itall", "-p", "bank", "--no-default-features"], "// One.\n    "),
+        (vec!["itall", "--manifest-path", "bank/Cargo.toml", "--features", "extra"], "// Two.\n    "),
+    ] {
+        fs::remove_file(MAP).unwrap();
+        pluck(&asked);
+        change("bank/src/lib.rs", "fn closes()", &format!("{left}fn closes()"));
+        let (_, said) = pluck(&["callers", "bank::open"]);
+        assert!(said.contains("\n1 test calls bank::open.\n  bank/src/lib.rs tests::closes\n"), "{said}");
+        change("bank/src/lib.rs", left, "");
+    }
+    change("bank/src/lib.rs", closes, "");
+    change("bank/Cargo.toml", "default = [\"extra\"]\nextra = []\ntill = []", "till = []");
+    change("Cargo.toml", "resolver = \"1\"\n", "");
+    pluck(&["itall", "--workspace"]);
+
     // Options that no longer work are named, since they came from the map.
     change("Cargo.toml", "[workspace]", "[profile.ci]\ninherits = \"dev\"\n\n[workspace]");
     pluck(&["itall", "--test", "wrong", "--profile", "ci"]);
@@ -360,7 +380,13 @@ fn answers_from_the_map() {
     .unwrap();
     let (members, fewer) =
         ("members = [\"bank\"]", "members = [\"bank\", \"other\"]\ndefault-members = [\".\"]");
+    // One that was mapped before it was left out keeps its tests.
+    pluck(&["itall", "--workspace"]);
     change("Cargo.toml", members, fewer);
+    change("bank/src/lib.rs", "fn takes_no_more", "// Changed.\n    fn takes_no_more");
+    let (_, said) = pluck(&["callers", "bank::take"]);
+    assert!(said.contains("\n  bank/src/lib.rs tests::takes_no_more_than_there_is\n"), "{said}");
+    change("bank/src/lib.rs", "// Changed.\n    ", "");
     fs::remove_file(MAP).unwrap();
     let (_, said) = pluck(&["callers", "refund"]);
     assert!(said.contains("\n1 test calls shop::checkout::refund.\n"), "{said}");
