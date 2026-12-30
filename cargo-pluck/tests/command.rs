@@ -252,7 +252,7 @@ fn answers_from_the_map() {
     change("bank/src/lib.rs", "pub fn open", "pub fn refund() {}\n\npub fn open");
     let (_, said) = pluck(&["callers", "refund"]);
     assert!(said.contains(" shop::checkout::refund."), "{said}");
-    assert!(said.contains("\nThere may be another refund that no test calls."), "{said}");
+    assert!(said.contains("\nThere may be another refund, which is not in the map."), "{said}");
     let (_, said) = pluck(&["callers", "bank::refund"]);
     assert!(said.contains("\n0 tests call bank::refund.") && !said.contains("another"), "{said}");
 
@@ -271,7 +271,7 @@ fn answers_from_the_map() {
     fs::remove_file(MAP).unwrap();
     let (_, said) = pluck(&["callers", "refund"]);
     assert!(said.contains("\n1 test calls shop::checkout::refund.\n"), "{said}");
-    assert!(said.contains("\nThere may be another refund that no test calls."), "{said}");
+    assert!(said.contains("\nThere may be another refund, which is not in the map."), "{said}");
     assert!(said.contains(" may call it too: bank/src/lib.rs, other/src/lib.rs.\n"), "{said}");
     assert!(!said.contains("--workspace"), "{said}");
     let (good, said) = pluck(&["callers", "other::far"]);

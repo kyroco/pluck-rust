@@ -84,7 +84,9 @@ pub fn from_map(project: &Project, asked: &str) -> Result<ExitCode, String> {
     let whole = functions.contains(asked);
     let all_known = known.is_some() && !project.sets_default;
     if !all_known && !whole && saved::written(project, last) > functions.len() {
-        println!("\nThere may be another {last} that no test calls. To see it, ask for its whole name.");
+        println!(
+            "\nThere may be another {last}, which is not in the map. To see it, ask for its whole name."
+        );
     }
     Ok(if good { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
