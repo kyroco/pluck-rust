@@ -299,7 +299,9 @@ cargo pluck refused 2:
     tests/right.rs:39 checks shop::checkout::refund, whose tests are in tests/wrong.rs. It belongs there.
 ```
 
-The file it names is the one that has an old test for the function. If there is none, it is the file that had a test for it first, according to `git blame`, and if git can't tell, the file with the most of them. CI services often make a shallow clone, which has no history to read, so fetch the full history there.
+The file it names is the one that has an old test for the function. If there is none, it is the file that had a test for it first, according to `git blame`, and if git can't tell, the file with the most of them.
+
+CI services and cloud agents often work in a shallow clone, which has only part of the history. When that is too little to tell which file was first, the check stops and says so. Run `git fetch --unshallow` there, or in GitHub Actions set `fetch-depth: 0` on `actions/checkout`.
 
 A test is identified by its test program and its name. An old test that is renamed or moved counts as new.
 

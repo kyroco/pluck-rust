@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `cargo pluck check --one-file` stops when a clone has too little git history to tell which file a function's tests belong in, and says how to fetch the rest. It used to name a file anyway, and it could be the wrong one.
+
 ## 0.6.0 "Fandyr"
 
 There is no 0.5.0 for Rust. The number and name are again those of the [Pluck for Elixir](https://github.com/kyroco/pluck) that this version matches.
