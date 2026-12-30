@@ -1,77 +1,182 @@
-//! How cargo was told to build the tests: the features, the profile and the target. Some tests are
-//! only there in some builds.
+//! How cargo was told to build the tests: which crates together, and the features, the profile and
+//! the target. Some tests are only there in some builds.
+//!
+//! A build is written as the options that give it again. Nothing is written for a plain build of the
+//! whole project.
 
+use crate::cargo::Project;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    env,
+    path::{Path, PathBuf},
 };
 
 /// What cargo says about one package of the project.
-#[derive(Default)]
 pub struct Package {
     pub name: String,
+    /// What cargo calls it when the name alone could be that of another one.
+    pub id: String,
     /// The folders of the project's packages that it depends on.
     pub needs: BTreeSet<PathBuf>,
     /// Each feature with those that it turns on.
     pub features: BTreeMap<String, Vec<String>>,
 }
 
-impl Package {
-    /// The options that say how this package was built, always written alike, so nothing for a plain
-    /// build. A feature that it hasn't is left out, since cargo refuses one.
-    pub fn build(&self, options: &[String]) -> String {
-        let (mut all, mut bare, mut named, mut other) = (false, false, BTreeSet::new(), BTreeSet::new());
-        let mut options =
-            options.iter().take_while(|option| *option != "--").flat_map(|option| split(option));
-        while let Some((option, value)) = options.next() {
-            let mut value = || value.clone().or_else(|| Some(options.next()?.0)).unwrap_or_default();
-            match option.as_str() {
-                "--all-features" => all = !self.features.is_empty(),
-                "--no-default-features" => bare = self.features.contains_key("default"),
-                "--features" => named.extend(value().split([',', ' ']).filter_map(|name| self.own(name))),
-                "--release" => _ = other.insert(option),
-                "--profile" | "--target" => _ = other.insert(format!("{option}={}", value())),
+#[derive(Default)]
+struct Options {
+    all_features: bool,
+    no_default: bool,
+    features: BTreeSet<String>,
+    workspace: bool,
+    exclude: BTreeSet<String>,
+    packages: BTreeSet<String>,
+    manifest: Option<String>,
+    // The profile and the target, as they are to be written.
+    other: BTreeSet<String>,
+}
+
+impl Options {
+    fn read<'a>(words: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut found = Self::default();
+        let mut words = words.into_iter().take_while(|word| *word != "--");
+        while let Some(word) = words.next() {
+            let (option, value) = split(word);
+            let mut value = || value.or_else(|| words.next()).unwrap_or_default().to_string();
+            match option {
+                "--all-features" => found.all_features = true,
+                "--no-default-features" => found.no_default = true,
+                "--features" => {
+                    let names = value();
+                    let names = names.split([',', ' ']).filter(|name| !name.is_empty());
+                    found.features.extend(names.map(String::from));
+                }
+                "--workspace" | "--all" => found.workspace = true,
+                "--exclude" => _ = found.exclude.insert(value()),
+                "--package" => _ = found.packages.insert(value()),
+                "--manifest-path" => found.manifest = Some(value()),
+                "--release" => _ = found.other.insert("--release".into()),
+                "--profile" | "--target" => _ = found.other.insert(format!("{option}={}", value())),
                 _ => {}
             }
         }
-        let mut build = vec![];
-        if all {
-            build.push("--all-features".into());
-        } else {
-            build.extend(bare.then(|| "--no-default-features".into()));
-            let named: Vec<_> = named.into_iter().filter(|name| bare || name != "default").collect();
-            build.extend((!named.is_empty()).then(|| format!("--features={}", named.join(","))));
-        }
-        build.extend(other);
-        build.join(" ")
+        found
     }
 
-    // Cargo also takes `package/feature`.
-    fn own(&self, feature: &str) -> Option<String> {
-        let name = match feature.split_once('/') {
-            Some((package, name)) if package == self.name => name,
-            Some(_) => return None,
-            None => feature,
+    fn write(self) -> String {
+        let mut words = vec![];
+        words.extend(self.workspace.then(|| "--workspace".to_string()));
+        words.extend(self.exclude.iter().map(|name| format!("--exclude={name}")));
+        words.extend(self.packages.iter().map(|name| format!("--package={name}")));
+        words.extend(self.all_features.then(|| "--all-features".into()));
+        words.extend(self.no_default.then(|| "--no-default-features".into()));
+        let features: Vec<_> = self.features.into_iter().collect();
+        words.extend((!features.is_empty()).then(|| format!("--features={}", features.join(","))));
+        words.extend(self.other);
+        words.join(" ")
+    }
+}
+
+// The long name of an option, and its value when that is in the same word.
+fn split(word: &str) -> (&str, Option<&str>) {
+    for (short, long) in [("-F", "--features"), ("-p", "--package")] {
+        if let Some(value) = word.strip_prefix(short) {
+            let value = value.strip_prefix('=').unwrap_or(value);
+            return (long, (!value.is_empty()).then_some(value));
+        }
+    }
+    match word.split_once('=') {
+        Some((option, value)) => (option, Some(value)),
+        None if word == "-r" => ("--release", None),
+        None => (word, None),
+    }
+}
+
+impl Project {
+    /// How a run with these options built the tests of the package in this folder.
+    pub fn build(&self, folder: &Path, asked: &[String]) -> String {
+        let mut options = Options::read(asked.iter().map(String::as_str));
+        if options.workspace && options.exclude.is_empty() && self.usual.is_empty() {
+            options.workspace = false;
+        } else if !options.workspace && options.packages.is_empty() {
+            options.packages.extend(self.here(options.manifest.as_deref()));
+        }
+        if !self.has_features(folder) {
+            let usual = self.usual.is_empty() || self.usual.contains(folder);
+            let packages = (!usual).then(|| self.packages[folder].name.clone()).into_iter().collect();
+            options = Options { packages, other: options.other, ..Options::default() };
+        }
+        options.write()
+    }
+
+    // The package that cargo takes when it isn't told, or none when that is the whole project.
+    fn here(&self, manifest: Option<&str>) -> Option<String> {
+        let here = match manifest {
+            Some(manifest) => Path::new(manifest).canonicalize(),
+            None => env::current_dir().and_then(|folder| folder.canonicalize()),
         };
-        self.features.contains_key(name).then(|| name.to_string())
+        let here = here.ok()?;
+        let around = self
+            .packages
+            .iter()
+            .filter(|(folder, _)| folder.canonicalize().is_ok_and(|folder| here.starts_with(folder)));
+        let (folder, package) = around.max_by_key(|(folder, _)| folder.components().count())?;
+        let whole = self.packages.len() == 1 || (*folder == self.root && !self.usual.is_empty());
+        (!whole).then(|| package.name.clone())
     }
 
-    /// The features that are on in such a build.
-    pub fn enabled(&self, build: &str) -> BTreeSet<String> {
-        let mut next = vec![];
-        for option in build.split(' ') {
-            match option.split_once('=') {
-                Some(("--features", names)) => next.extend(names.split(',').map(String::from)),
-                _ if option == "--all-features" => next.extend(self.features.keys().cloned()),
-                _ => {}
+    /// The options that give this build of the package in this folder again.
+    pub fn again(&self, folder: &Path, build: &str) -> Vec<String> {
+        let options = Options::read(build.split_whitespace());
+        let mut words = vec![];
+        if !options.workspace && options.packages.is_empty() {
+            if self.has_features(folder) {
+                words.extend(self.every_crate.iter().cloned());
+            } else {
+                words.extend(["-p".into(), self.packages[folder].id.clone()]);
             }
         }
-        if !build.split(' ').any(|option| option == "--no-default-features") {
+        words.extend(build.split_whitespace().map(String::from));
+        words
+    }
+
+    // Cargo shares the features of the packages that it builds together. Where there are none, it
+    // makes no difference which these were.
+    fn has_features(&self, folder: &Path) -> bool {
+        self.with_what_it_needs(folder).iter().any(|folder| !self.packages[folder].features.is_empty())
+    }
+
+    /// Whether the project still has the packages and the features of this build.
+    pub fn has(&self, build: &str) -> bool {
+        let options = Options::read(build.split_whitespace());
+        let named = |name: &str| self.packages.values().find(|package| package.name == name);
+        // A package can also be named by an address or with a version, which cargo looks into.
+        let is_name = |name: &str| !name.contains(['/', '@', '#', '*', '?', '[']);
+        let feature = |feature: &String| match feature.split_once('/') {
+            Some((package, name)) => named(package).is_none_or(|package| package.features.contains_key(name)),
+            None => self.packages.values().any(|package| package.features.contains_key(feature)),
+        };
+        options.packages.iter().all(|name| !is_name(name) || named(name).is_some())
+            && options.features.iter().all(feature)
+    }
+
+    /// The features of a package that are surely on with these options. Other packages may turn on
+    /// more.
+    pub fn enabled<'a>(&self, folder: &Path, words: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
+        let (options, package) = (Options::read(words), &self.packages[folder]);
+        let mut next: Vec<String> = vec![];
+        if options.all_features {
+            next.extend(package.features.keys().cloned());
+        }
+        if !options.no_default {
             next.push("default".into());
         }
+        next.extend(options.features.iter().map(|feature| match feature.split_once('/') {
+            Some((name, feature)) if name == package.name => feature.to_string(),
+            _ => feature.clone(),
+        }));
         let mut on = BTreeSet::new();
         while let Some(name) = next.pop() {
-            if let Some(more) = self.features.get(&name) {
+            if let Some(more) = package.features.get(&name) {
                 if on.insert(name) {
                     next.extend(more.iter().cloned());
                 }
@@ -79,18 +184,17 @@ impl Package {
         }
         on
     }
-}
 
-// The long name of an option, and its value when that is in the same word.
-fn split(option: &str) -> Option<(String, Option<String>)> {
-    let (name, value) = match option.split_once('=') {
-        Some((name, value)) => (name, Some(value)),
-        None => (option, None),
-    };
-    Some(match (name, name.strip_prefix("-F")) {
-        (_, Some("")) => ("--features".into(), value.map(String::from)),
-        (_, Some(names)) => ("--features".into(), Some(names.into())),
-        ("-r", _) => ("--release".into(), None),
-        _ => (name.into(), value.map(String::from)),
-    })
+    /// The folders of a package and of the project's packages that it depends on.
+    pub fn with_what_it_needs(&self, folder: &Path) -> BTreeSet<PathBuf> {
+        let (mut found, mut next) = (BTreeSet::new(), vec![folder.to_path_buf()]);
+        while let Some(folder) = next.pop() {
+            if let Some(package) = self.packages.get(&folder) {
+                if found.insert(folder) {
+                    next.extend(package.needs.iter().cloned());
+                }
+            }
+        }
+        found
+    }
 }

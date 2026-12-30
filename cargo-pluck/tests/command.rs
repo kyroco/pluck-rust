@@ -207,6 +207,7 @@ fn answers_from_the_map() {
     change("Cargo.toml", "[workspace]", "[features]\nslow = []\n\n[workspace]");
     let slow = "#[cfg(feature = \"slow\")]\n#[test]\nfn waits() {\n    checkout::cancel();\n}\n\n";
     change("tests/wrong.rs", "#[checks(checkout::refund)]", &format!("{slow}#[checks(checkout::refund)]"));
+    pluck(&["itall", "--workspace"]);
     pluck(&["itall", "--test", "wrong", "--features", "slow"]);
     let waits = "\n1 test calls shop::checkout::cancel. The map is current";
     change("tests/wrong.rs", "fn waits()", "// Changed.\nfn waits()");
@@ -222,7 +223,10 @@ fn answers_from_the_map() {
     // A run without the feature says nothing about it.
     change("tests/wrong.rs", "// Changed.\n", "");
     let (_, said) = pluck(&["callers", "bank::open"]);
-    assert!(said.contains("\nSome tests were mapped with `--features=slow`, so run it"), "{said}");
+    assert!(
+        said.contains("\nSome tests were mapped with `--package=shop --features=slow`, so run it"),
+        "{said}"
+    );
     pluck(&["itall", "--test", "wrong"]);
     let (_, said) = pluck(&["callers", "checkout::cancel"]);
     assert!(said.contains(waits), "{said}");
@@ -231,14 +235,22 @@ fn answers_from_the_map() {
     // It leaves the map when it is gone, and so does a feature that is.
     change("tests/wrong.rs", slow, "");
     let (_, said) = pluck(&["callers", "checkout::cancel"]);
-    assert!(said.contains("\n0 tests call shop::checkout::cancel. The map is current.\n"), "{said}");
+    assert!(said.contains("\n0 tests call shop::checkout::cancel. The map is current"), "{said}");
     change("tests/wrong.rs", "#[checks(checkout::refund)]", &format!("{slow}#[checks(checkout::refund)]"));
     change("Cargo.toml", "slow = []", "default = [\"slow\"]\nslow = []");
     pluck(&["itall", "--workspace"]);
     change("Cargo.toml", "default = [\"slow\"]\n", "");
     let (_, said) = pluck(&["callers", "checkout::cancel"]);
-    assert!(said.contains("\n0 tests call shop::checkout::cancel. The map is current.\n"), "{said}");
+    assert!(said.contains("\n0 tests call shop::checkout::cancel.\n"), "{said}");
     change("tests/wrong.rs", slow, "");
+
+    // So does a file that a plain build no longer has, and the answer says so.
+    let needs = "[[test]]\nname = \"wrong\"\nrequired-features = [\"slow\"]\n\n";
+    change("Cargo.toml", "[features]", &format!("{needs}[features]"));
+    let (_, said) = pluck(&["callers", "checkout::refund"]);
+    assert!(said.contains("\n0 tests call shop::checkout::refund.\n"), "{said}");
+    assert!(said.contains(" keeps them out of a plain build: tests/wrong.rs."), "{said}");
+    change("Cargo.toml", needs, "");
     change("Cargo.toml", "[features]\nslow = []\n\n", "");
 
     // Cargo shares the features of the crates that it builds together.

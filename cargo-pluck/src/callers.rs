@@ -10,7 +10,6 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
     process::ExitCode,
 };
 
@@ -23,37 +22,43 @@ pub fn from_map(project: &Project, asked: &str) -> Result<ExitCode, String> {
     let mut known = None;
     let mut good = true;
 
-    // What cargo is to run: the whole project, or the test files of each package.
-    let mut runs: BTreeMap<(&Path, Vec<String>), Vec<String>> = BTreeMap::new();
+    // What cargo is to run again: the test files of each build, with the options that give it.
+    let mut runs: BTreeMap<(&str, Vec<String>), BTreeSet<&str>> = BTreeMap::new();
     let functions = called(&lines, asked);
     for (file, line) in &lines {
         if line.fingerprint != prints[file] && functions.iter().any(|name| line.calls(name)) {
-            let program = &project.programs[file];
             for (build, _) in line.builds.iter().filter(|(_, print)| **print != prints[file]) {
-                let (picks, options) = program.again(&project.packages[&program.folder], build);
-                runs.entry((&program.folder, options)).or_default().extend(picks);
+                let options = project.again(&project.programs[file].folder, build);
+                runs.entry((build, options)).or_default().insert(file);
             }
         }
     }
     let nothing = lines.is_empty();
-    let mut keep = |found: Found| -> Result<Option<Found>, String> {
+    let mut keep = |found: Found, build: &str| -> Result<Option<Found>, String> {
         if !found.good {
             return Ok(None);
         }
         let wrong = wrong(&found.map);
         print!("{wrong}");
         good &= wrong.is_empty() && found.map.tests.iter().all(|test| test.result != "failed");
-        saved::save(project, &found.map, &prints)?;
+        saved::save(project, &found.map, &prints, |_| build.into())?;
         Ok(Some(found))
     };
     if nothing {
-        let Some(found) = keep(cargo::count_all(project)?)? else {
+        let Some(found) = keep(cargo::count_all(project)?, "")? else {
             return Ok(ExitCode::FAILURE);
         };
         known = Some(found.map.functions);
     }
-    for ((package, options), picks) in &runs {
-        if keep(cargo::count_again(project, package, options, picks)?)?.is_none() {
+    for ((build, options), files) in &runs {
+        if keep(cargo::count_again(project, options, files)?, build)?.is_none() {
+            if !build.is_empty() {
+                eprintln!(
+                    "\nThese ran with the options that they were mapped with: {build}\nIf those no longer \
+                     work, remove {} and ask again.",
+                    saved::path(project).display()
+                );
+            }
             return Ok(ExitCode::FAILURE);
         }
     }
@@ -72,7 +77,7 @@ pub fn from_map(project: &Project, asked: &str) -> Result<ExitCode, String> {
     }
     let last = asked.rsplit("::").next().unwrap_or(asked);
     functions.extend(named(known.iter().flatten(), asked));
-    if functions.is_empty() && project.sets_default && saved::written(project, last) > 0 {
+    if functions.is_empty() && !project.usual.is_empty() && saved::written(project, last) > 0 {
         return Err(format!(
             "the crates in this project's default-members have no function {asked}. For one of another \
              crate, name that crate too: cargo pluck callers {asked} -p <crate>"
@@ -84,7 +89,7 @@ pub fn from_map(project: &Project, asked: &str) -> Result<ExitCode, String> {
     functions.iter().for_each(|function| print!("{}", answer(project, function, &lines, &prints)));
     // The map has no function that no test calls, and one of those may be meant too.
     let whole = functions.contains(asked);
-    let all_known = known.is_some() && !project.sets_default;
+    let all_known = known.is_some() && project.usual.is_empty();
     if !all_known && !whole && saved::written(project, last) > functions.len() {
         println!(
             "\nThere may be another {last}, which is not in the map. To see it, ask for its whole name."
@@ -111,7 +116,7 @@ fn answer(project: &Project, function: &str, lines: &Lines, prints: &BTreeMap<St
         };
         group.push(file.as_str());
     }
-    let is_usual = |program: &Program| program.usual(&project.packages[&program.folder].enabled("")) > 0;
+    let is_usual = |program: &Program| program.usual(&project.enabled(&program.folder, [])) > 0;
     let new =
         project.programs.iter().filter(|(file, program)| is_usual(program) && !lines.contains_key(*file));
     unknown.extend(new.map(|(file, _)| file.as_str()));
@@ -129,35 +134,66 @@ fn answer(project: &Project, function: &str, lines: &Lines, prints: &BTreeMap<St
     doubts.extend(may_call(&unknown, ["is not in the map yet", "are not in the map yet"], SHOWN));
     doubts.extend(may_call(&code, ["ran code that changed since the map was saved"; 2], SHOWN));
 
+    let (all, what) = match (project.usual.is_empty(), project.packages.len()) {
+        (false, _) => ("`cargo pluck itall -p` with the name of a crate", "its part"),
+        (_, 1) => ("`cargo pluck itall`", "the whole map"),
+        _ => ("`cargo pluck itall --workspace`", "the whole map"),
+    };
+    let builds = |wanted: &dyn Fn(&str, &saved::Line) -> bool| {
+        let lines = lines.iter().filter(|(file, line)| wanted(file, line));
+        let builds: BTreeSet<_> = lines.flat_map(|(_, line)| line.builds.keys()).collect();
+        let builds = builds.into_iter().filter(|build| !build.is_empty());
+        builds.map(|build| format!("`{build}`")).collect::<Vec<_>>().join(" or ")
+    };
+    // A plain build may have tests that no other has.
+    let other = builds(&|file, line| {
+        is_usual(&project.programs[file]) && line.builds.keys().all(|build| !build.is_empty())
+    });
+    // These are not in a plain build at all.
+    let needing = project.programs.iter().filter(|(file, program)| {
+        program.most() > 0 && !is_usual(program) && lines.get(*file).is_none_or(|line| line.tests.is_empty())
+    });
+    let needing: Vec<_> = needing.map(|(file, _)| file.as_str()).collect();
+    let current = match (doubts.is_empty(), other.is_empty() && needing.is_empty()) {
+        (true, true) => " The map is current.",
+        (true, false) => " The map is current for the builds that it has.",
+        _ => "",
+    };
+    if !doubts.is_empty() {
+        doubts.push(format!("{all} brings {what} up to date."));
+        let stale = builds(&|file, line| line.fingerprint != prints[file]);
+        if !stale.is_empty() {
+            doubts.push(format!("Some tests were mapped with {stale}, so run it with that too."));
+        }
+    } else if !other.is_empty() {
+        let more = format!("{all} adds what a plain build has.");
+        doubts.push(format!("Some test files were mapped only with {other}. {more}"));
+    }
+
+    if !needing.is_empty() {
+        doubts.push(format!(
+            "Not in the map, since `required-features` keeps them out of a plain build: {}. \
+             `cargo pluck itall --features` with those adds them.",
+            first(&needing, SHOWN)
+        ));
+    }
+
     let tests = saved::tests(lines, function);
     let calls = if tests.len() == 1 { "calls" } else { "call" };
-    let current = if doubts.is_empty() { " The map is current." } else { "" };
     let mut out = format!("\n{} {calls} {function}.{current}\n", count(tests.len(), "test"));
     tests.iter().for_each(|test| out += &format!("  {test}\n"));
-    if !doubts.is_empty() {
-        doubts.push(match (project.sets_default, project.packages.len()) {
-            (true, _) => "`cargo pluck itall -p` with the name of a crate brings its part up to date.".into(),
-            (_, 1) => "`cargo pluck itall` brings the whole map up to date.".into(),
-            _ => "`cargo pluck itall --workspace` brings the whole map up to date.".into(),
-        });
-        let stale = lines.iter().flat_map(|(file, line)| {
-            line.builds.iter().filter(|(build, print)| !build.is_empty() && **print != prints[file])
-        });
-        let builds: BTreeSet<_> = stale.map(|(build, _)| format!("`{build}`")).collect();
-        if !builds.is_empty() {
-            let builds = builds.into_iter().collect::<Vec<_>>().join(" or ");
-            doubts.push(format!("Some tests were mapped with {builds}, so run it with that too."));
-        }
-    }
     doubts.iter().for_each(|doubt| out += &format!("\n{doubt}\n"));
     out
 }
 
 fn may_call(files: &[&str], [one, many]: [&str; 2], shown: usize) -> Option<String> {
     let why = if files.len() == 1 { format!("file {one}") } else { format!("files {many}") };
+    (!files.is_empty())
+        .then(|| format!("{} other test {why} and may call it too: {}.", files.len(), first(files, shown)))
+}
+
+fn first(files: &[&str], shown: usize) -> String {
     let more = files.len().saturating_sub(shown);
     let more = if more > 0 { format!(" and {more} more") } else { String::new() };
-    let named = files.iter().take(shown).copied().collect::<Vec<_>>().join(", ");
-    (!files.is_empty())
-        .then(|| format!("{} other test {why} and may call it too: {named}{more}.", files.len()))
+    files.iter().take(shown).copied().collect::<Vec<_>>().join(", ") + &more
 }

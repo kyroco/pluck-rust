@@ -54,7 +54,7 @@ impl Line {
                 .collect()
         };
         let file = line["file"].as_str()?.to_string();
-        let package = &project.packages[&project.programs.get(&file)?.folder];
+        project.programs.get(&file)?;
         let tests = line["tests"].as_object()?.iter().map(|(test, functions)| {
             let (functions, labels) = (names(functions), names(&line["labels"][test]));
             (test.clone(), Calls { functions, labels, build: String::new() })
@@ -63,11 +63,11 @@ impl Line {
         let mut fingerprint = line["fingerprint"].as_str()?.to_string();
         let mut builds = BTreeMap::new();
         for (written, of) in line["builds"].as_object().into_iter().flatten() {
-            let options: Vec<_> = written.split_whitespace().map(String::from).collect();
-            let build = package.build(&options);
-            // A feature that is gone took its tests with it.
-            let print = if build == *written { of["fingerprint"].as_str()? } else { "" };
-            if print.is_empty() {
+            // What was built with something that is gone runs as a plain build does.
+            let there = project.has(written);
+            let build = if there { written.clone() } else { String::new() };
+            let print = if there { of["fingerprint"].as_str()? } else { "" };
+            if !there {
                 fingerprint.clear();
             }
             for name in names(&of["tests"]) {
@@ -116,7 +116,7 @@ pub fn shown(file: &str, test: &str, labeled: bool) -> String {
     format!("{file} {test}{}", if labeled { " (labeled)" } else { "" })
 }
 
-fn path(project: &Project) -> PathBuf {
+pub fn path(project: &Project) -> PathBuf {
     project.folder.join("map.jsonl")
 }
 
@@ -127,22 +127,26 @@ pub fn read(project: &Project) -> Lines {
 }
 
 /// Puts what a run found in the map. `prints` are the fingerprints from before the run, so what
-/// changed meanwhile is out of date.
-pub fn save(project: &Project, map: &Map, prints: &BTreeMap<String, String>) -> Result<(), String> {
+/// changed meanwhile is out of date. `build` says how the tests of the package in a folder were built.
+pub fn save(
+    project: &Project,
+    map: &Map,
+    prints: &BTreeMap<String, String>,
+    build: impl Fn(&Path) -> String,
+) -> Result<(), String> {
     let mut lines = read(project);
     for (file, left_out) in &map.programs {
         let Some(print) = prints.get(file) else { continue };
-        let build = project.packages[&project.programs[file].folder].build(&map.asked);
+        let build = build(&project.programs[file].folder);
         let mut line = lines.remove(file).unwrap_or_default();
         let current = line.builds.get(&build) == Some(print);
         let (ignored, ran): (Vec<&Test>, _) =
             map.tests.iter().filter(|test| test.file == *file).partition(|test| test.result == "ignored");
-        // What the other tests called stays, and is as current as it was. So does a test that this
-        // build may not have.
+        // What a test that was left out called stays, and is as current as it was. So does a test
+        // that this build may not have.
         line.tests.retain(|name, calls| {
             let is_ignored = ignored.iter().any(|test| test.name == *name);
-            !ran.iter().any(|test| test.name == *name)
-                && (current || *left_out || is_ignored || calls.build != build)
+            !ran.iter().any(|test| test.name == *name) && (*left_out || is_ignored || calls.build != build)
         });
         let whole = !*left_out && line.tests.values().all(|calls| calls.build != build);
         line.builds.insert(build.clone(), if current || whole { print.clone() } else { String::new() });
@@ -181,11 +185,11 @@ pub fn fingerprints(project: &Project) -> BTreeMap<String, String> {
         project.packages.keys().map(|folder| (folder.as_path(), Code::read(folder, &targets))).collect();
     let print = |(file, program): (&String, &Program)| {
         let own = program.sources.iter().flat_map(|(source, is_test)| own_files(source, *is_test)).collect();
-        let mut rest = String::new();
+        let mut rest = project.features.clone();
         if program.sources.values().any(|is_test| *is_test) {
             rest += &code[program.folder.as_path()].helpers;
         }
-        for folder in with_what_it_needs(&program.folder, project) {
+        for folder in project.with_what_it_needs(&program.folder) {
             rest += &code[folder.as_path()].library;
         }
         (file.clone(), short(&hash(own)) + &short(&rest))
@@ -259,18 +263,6 @@ fn own_files(source: &Path, is_test: bool) -> BTreeSet<PathBuf> {
         rust_files(folder, &mut files);
     }
     files
-}
-
-fn with_what_it_needs(folder: &Path, project: &Project) -> BTreeSet<PathBuf> {
-    let (mut found, mut next) = (BTreeSet::new(), vec![folder.to_path_buf()]);
-    while let Some(folder) = next.pop() {
-        if let Some(package) = project.packages.get(&folder) {
-            if found.insert(folder) {
-                next.extend(package.needs.iter().cloned());
-            }
-        }
-    }
-    found
 }
 
 // Those of the package in this folder, and not of a package inside it or of what cargo built.

@@ -32,10 +32,13 @@ pub struct Project {
     pub programs: BTreeMap<String, Program>,
     /// By the folder of each.
     pub packages: BTreeMap<PathBuf, Package>,
-    // What to tell cargo to take every crate, or those that `default-members` names when the project
-    // sets it. The others may be of a kind that can't be built here.
-    every_crate: Vec<String>,
-    pub sets_default: bool,
+    /// What to tell cargo to take every crate, or those that `default-members` names when the project
+    /// sets it. The others may be of a kind that can't be built here.
+    pub every_crate: Vec<String>,
+    /// The folders of those, when the project sets it.
+    pub usual: BTreeSet<PathBuf>,
+    /// All that the project says about features. They decide which tests there are.
+    pub features: String,
 }
 
 /// The targets that share a name in one package, such as a library and its program.
@@ -49,12 +52,26 @@ pub struct Program {
 }
 
 struct Pick {
-    // What to tell cargo to test this one alone.
-    args: Vec<String>,
+    // What cargo calls its kind, and its name.
+    kind: String,
+    name: String,
     // The features without which cargo refuses it.
     features: BTreeSet<String>,
     // Whether cargo tests it unless it is told otherwise.
     usual: bool,
+}
+
+impl Pick {
+    // What to tell cargo to test this one alone. Cargo refuses the name of one that lacks a feature,
+    // and is content with all of its kind.
+    fn arg(&self, on: &BTreeSet<String>) -> String {
+        match self.kind.as_str() {
+            "lib" => "--lib".into(),
+            "bench" if !self.features.is_subset(on) => "--benches".into(),
+            kind if !self.features.is_subset(on) => format!("--{kind}s"),
+            kind => format!("--{kind}={}", self.name),
+        }
+    }
 }
 
 impl Program {
@@ -63,18 +80,9 @@ impl Program {
         self.picks.iter().filter(|pick| pick.usual && pick.features.is_subset(on)).count()
     }
 
-    /// What to tell cargo to test these again as they were built. Those that need more features are
-    /// left out, as cargo does, unless there is no other.
-    pub fn again(&self, package: &Package, build: &str) -> (Vec<String>, Vec<String>) {
-        let on = package.enabled(build);
-        let mut options: Vec<String> = build.split_whitespace().map(String::from).collect();
-        let mut picks: Vec<_> = self.picks.iter().filter(|pick| pick.features.is_subset(&on)).collect();
-        if picks.is_empty() {
-            picks = self.picks.iter().collect();
-            let features: Vec<_> = picks.iter().flat_map(|pick| pick.features.iter().cloned()).collect();
-            options.push(format!("--features={}", features.join(",")));
-        }
-        (picks.into_iter().flat_map(|pick| pick.args.clone()).collect(), options)
+    /// How many it may test, with other features.
+    pub fn most(&self) -> usize {
+        self.picks.iter().filter(|pick| pick.usual).count()
     }
 }
 
@@ -106,12 +114,12 @@ pub fn compile(rustc: &str, args: &[String]) -> Result<ExitCode, String> {
 
 /// Every test with its label. Nothing is counted, so these are the programs cargo builds anyway.
 pub fn list(project: &Project, args: &[String]) -> Result<Found, String> {
-    find(project, args, LIST)?.with_tests()
+    find(project, args, LIST, "")?.with_tests()
 }
 
 /// Every test with the functions it ran.
 pub fn count(project: &Project, args: &[String]) -> Result<Found, String> {
-    find(project, args, RUN)?.with_tests()
+    find(project, args, RUN, "")?.with_tests()
 }
 
 /// The same for the whole project.
@@ -119,29 +127,44 @@ pub fn count_all(project: &Project) -> Result<Found, String> {
     count(project, &project.every_crate)
 }
 
-/// The same for some test files of one package, which may have no tests left.
-pub fn count_again(
-    project: &Project,
-    package: &Path,
-    options: &[String],
-    picks: &[String],
-) -> Result<Found, String> {
-    let manifest = package.join("Cargo.toml").to_string_lossy().into_owned();
-    let args = ["--manifest-path".into(), manifest];
-    find(project, &[&args, options, picks].concat(), RUN)
+/// The same for some test files, which may have no tests left, built again as they were.
+pub fn count_again(project: &Project, options: &[String], files: &BTreeSet<&str>) -> Result<Found, String> {
+    let manifest = project.root.join("Cargo.toml").to_string_lossy().into_owned();
+    let mut args = vec!["--manifest-path".into(), manifest];
+    args.extend(options.iter().cloned());
+    let (mut picks, mut only) = (BTreeSet::new(), String::new());
+    for program in files.iter().map(|file| &project.programs[*file]) {
+        let on = project.enabled(&program.folder, options.iter().map(String::as_str));
+        for pick in &program.picks {
+            picks.insert(pick.arg(&on));
+            only += &format!("{}\t{}\n", program.folder.display(), pick.name.replace('-', "_"));
+        }
+    }
+    args.extend(picks);
+    let mut found = find(project, &args, RUN, &only)?;
+    // All of each file was asked for. One that did not start has no tests in this build.
+    found.map.programs = files.iter().map(|file| (file.to_string(), false)).collect();
+    Ok(found)
 }
 
 /// The project's functions, without running a test.
 pub fn names(project: &Project) -> Result<Found, String> {
-    find(project, &project.every_crate, NAMES)
+    find(project, &project.every_crate, NAMES, "")
 }
 
-fn find(project: &Project, args: &[String], role: &str) -> Result<Found, String> {
+// `only` names the programs to start, or none for all that cargo starts.
+fn find(project: &Project, args: &[String], role: &str, only: &str) -> Result<Found, String> {
     let run = project.folder.join("run");
     if run.exists() {
         fs::remove_dir_all(&run).map_err(|why| format!("{}: {why}", run.display()))?;
     }
     fs::create_dir_all(&run).map_err(|why| format!("{}: {why}", run.display()))?;
+    if !only.is_empty() {
+        let file = run::only(&run);
+        fs::create_dir(file.parent().unwrap_or(&run))
+            .and_then(|()| fs::write(&file, only))
+            .map_err(|why| format!("{}: {why}", file.display()))?;
+    }
 
     let picked = args.iter().take_while(|arg| *arg != "--").any(|arg| {
         let picks = ["--lib", "--bin", "--bins", "--test", "--tests", "--example", "--examples", "--bench"];
@@ -166,7 +189,7 @@ fn find(project: &Project, args: &[String], role: &str) -> Result<Found, String>
             .env("CARGO_BUILD_BUILD_DIR", &project.build);
     }
     let status = cargo.status().map_err(|why| format!("cargo: {why}"))?;
-    Ok(Found { map: Map::read(&run, project, args)?, good: status.success() })
+    Ok(Found { map: Map::read(&run, project, args, picked)?, good: status.success() })
 }
 
 fn me() -> Result<PathBuf, String> {
@@ -197,28 +220,44 @@ pub fn project() -> Result<Project, String> {
         programs: BTreeMap::new(),
         packages: BTreeMap::new(),
         every_crate: vec!["--workspace".into()],
-        sets_default: false,
+        usual: BTreeSet::new(),
+        features: String::new(),
     };
     let manifest = fs::read_to_string(project.root.join("Cargo.toml")).unwrap_or_default();
     if manifest.lines().any(|line| line.trim_start().starts_with("default-members")) {
         let chosen = all(&data["workspace_default_members"]);
         project.every_crate = chosen.iter().flat_map(|id| ["-p".into(), text(id)]).collect();
-        project.sets_default = true;
     }
     let folder = |package: &Value| {
         let manifest = PathBuf::from(text(&package["manifest_path"]));
         manifest.parent().unwrap_or(&manifest).to_path_buf()
     };
     let packages = all(&data["packages"]);
+    if project.every_crate[0] == "-p" {
+        let chosen = packages.iter().filter(|package| project.every_crate.contains(&text(&package["id"])));
+        project.usual = chosen.map(folder).collect();
+    }
     // By name, since a `[patch]` can put a package of the project where another one is asked for.
     let folders: BTreeMap<String, PathBuf> =
         packages.iter().map(|package| (text(&package["name"]), folder(package))).collect();
     for package in packages {
         let folder = folder(&package);
         let needs = all(&package["dependencies"]);
+        let ours = |one: &&Value| folders.contains_key(one["name"].as_str().unwrap_or_default());
+        project.features += &format!("{}{}", package["name"], package["features"]);
+        for one in needs.iter().filter(ours) {
+            for key in ["name", "features", "uses_default_features", "optional"] {
+                project.features += &one[key].to_string();
+            }
+        }
         let needs = needs.iter().filter_map(|one| folders.get(one["name"].as_str()?).cloned());
         let features = serde_json::from_value(package["features"].clone()).unwrap_or_default();
-        let known = Package { name: text(&package["name"]), needs: needs.collect(), features };
+        let known = Package {
+            name: text(&package["name"]),
+            id: text(&package["id"]),
+            needs: needs.collect(),
+            features,
+        };
         project.packages.insert(folder.clone(), known);
 
         for target in all(&package["targets"]) {
@@ -238,12 +277,10 @@ pub fn project() -> Result<Project, String> {
             let program = project.programs.entry(file).or_default();
             program.folder.clone_from(&folder);
             program.sources.insert(source, is_test);
-            let pick = match kind.as_str() {
-                "test" | "bench" | "example" | "bin" => vec![format!("--{kind}"), name],
-                _ => vec!["--lib".into()],
-            };
+            project.features += &target["required-features"].to_string();
             let features = all(&target["required-features"]).iter().map(text).collect();
-            program.picks.push(Pick { args: pick, features, usual: target["test"] == true });
+            let kind = if is_test || kind == "bin" { kind } else { "lib".into() };
+            program.picks.push(Pick { kind, name, features, usual: target["test"] == true });
         }
     }
     Ok(project)
