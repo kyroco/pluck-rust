@@ -486,14 +486,24 @@ fn refuses_new_tests() {
                   whose tests are in tests/wrong.rs. It belongs there.\n";
     assert!(said.contains(second), "{said}");
 
+    let first = |said: String| {
+        assert!(said.contains("cargo pluck refused 3:\n"), "{said}");
+        let right = "whose tests are in tests/right.rs. It belongs there.";
+        assert_eq!(said.matches(right).count(), 2, "{said}");
+    };
     git(&["init", "-q"], "");
-    for (file, year) in [("tests/right.rs", "2020"), ("tests/wrong.rs", "2021")] {
-        git(&["add", file], "");
-        git(&["commit", "-qm", file], &format!("{year}-01-01T12:00:00Z"));
-    }
-    let (_, said) = pluck(&["check", "--one-file"]);
-    assert!(said.contains("cargo pluck refused 3:\n"), "{said}");
-    assert_eq!(said.matches("whose tests are in tests/right.rs. It belongs there.").count(), 2, "{said}");
+    git(&["commit", "-qm", "nothing", "--allow-empty"], "2019-01-01T12:00:00Z");
+    git(&["add", "tests/right.rs"], "");
+    git(&["commit", "-qm", "right"], "2020-01-01T12:00:00Z");
+    // A file that is not committed yet is the second one, also in a clone with no history.
+    in_a_shallow_clone(|| {
+        first(pluck(&["check", "--one-file"]).1);
+        git(&["add", "tests/wrong.rs"], "");
+        first(pluck(&["check", "--one-file"]).1);
+    });
+    git(&["add", "tests/wrong.rs"], "");
+    git(&["commit", "-qm", "wrong"], "2021-01-01T12:00:00Z");
+    first(pluck(&["check", "--one-file"]).1);
 
     let (good, said) = pluck(&["check", "--write-old-tests"]);
     assert!(good && said.contains("Tests written to pluck_old_tests.txt: 11."), "{said}");
@@ -501,6 +511,10 @@ fn refuses_new_tests() {
     assert!(!good && said.contains("is already written"), "{said}");
     let (good, said) = pluck(&["check", "--one-file"]);
     assert!(good && said.contains("\nTests checked: 11\n"), "{said}");
+    in_a_shallow_clone(|| {
+        let (good, said) = pluck(&["check", "--one-file"]);
+        assert!(good, "{said}");
+    });
 
     let new = "#[test]\nfn bare() {}\n\n\
                #[pluck_rust::checks(shop::cart::total)]\n#[test]\nfn elsewhere() {}\n";
@@ -513,6 +527,19 @@ fn refuses_new_tests() {
         said.contains("\n  tests/new.rs elsewhere\n    tests/new.rs:4 checks shop::cart::total"),
         "{said}"
     );
+}
+
+// The shop with only its last commit, for a while.
+fn in_a_shallow_clone(check: impl FnOnce()) {
+    let part = concat!(env!("CARGO_TARGET_TMPDIR"), "/part");
+    let _ = fs::remove_dir_all(part);
+    git(&["clone", "-q", "--depth", "1", &format!("file://{SHOP}"), part], "");
+    let (whole, now) = (Path::new(part).join("whole"), Path::new(SHOP).join(".git"));
+    fs::rename(&now, &whole).unwrap();
+    fs::rename(Path::new(part).join(".git"), &now).unwrap();
+    check();
+    fs::remove_dir_all(&now).unwrap();
+    fs::rename(whole, now).unwrap();
 }
 
 fn git(args: &[&str], date: &str) {
