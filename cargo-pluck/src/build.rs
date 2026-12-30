@@ -64,6 +64,7 @@ impl Options {
 
     fn write(self) -> String {
         let mut words = vec![];
+        words.extend(self.manifest.map(|manifest| format!("--manifest-path={manifest}")));
         words.extend(self.workspace.then(|| "--workspace".to_string()));
         words.extend(self.exclude.iter().map(|name| format!("--exclude={name}")));
         words.extend(self.packages.iter().map(|name| format!("--package={name}")));
@@ -91,22 +92,23 @@ fn split(word: &str) -> (&str, Option<&str>) {
     }
 }
 
-// A build says itself which packages it had, unless these are all.
-fn with(packages: &[String], build: &str) -> Vec<String> {
-    let options = Options::read(build.split_whitespace());
-    let says = options.workspace || !options.packages.is_empty();
-    let build = build.split_whitespace().map(String::from);
-    packages.iter().filter(|_| !says).cloned().chain(build).collect()
-}
-
 impl Project {
     /// How a run with these options built the tests of the package in this folder.
     pub fn build(&self, folder: &Path, asked: &[String]) -> String {
         let mut options = Options::read(asked.iter().map(String::as_str));
+        let here = self.here(options.manifest.as_deref()).filter(|here| **here != self.root);
+        // With the older resolver, cargo uses these options for this package and no other.
+        let own = options.all_features || options.no_default || !options.features.is_empty();
+        let within = here.filter(|_| own).and_then(|here| here.strip_prefix(&self.root).ok());
+        options.manifest = within.map(|folder| folder.join("Cargo.toml").to_string_lossy().into_owned());
         if options.workspace && options.exclude.is_empty() && self.usual.is_empty() {
             options.workspace = false;
         } else if !options.workspace && options.packages.is_empty() {
-            options.packages.extend(self.here(options.manifest.as_deref()));
+            // The package that cargo takes when it isn't told, unless that is the whole project.
+            let root = || self.usual.is_empty().then_some(&self.root);
+            let folder = here.or_else(root).filter(|_| self.packages.len() > 1);
+            let package = folder.and_then(|folder| self.packages.get(folder));
+            options.packages.extend(package.map(|package| package.name.clone()));
         }
         if !self.has_features(folder) {
             let plain = self.plain(folder);
@@ -115,8 +117,8 @@ impl Project {
         options.write()
     }
 
-    // The package that cargo takes when it isn't told, or none when that is the whole project.
-    fn here(&self, manifest: Option<&str>) -> Option<String> {
+    // The folder of the package that cargo is started for.
+    fn here(&self, manifest: Option<&str>) -> Option<&PathBuf> {
         let here = match manifest {
             Some(manifest) => Path::new(manifest).canonicalize(),
             None => env::current_dir().and_then(|folder| folder.canonicalize()),
@@ -124,35 +126,50 @@ impl Project {
         let here = here.ok()?;
         let around = self
             .packages
-            .iter()
-            .filter(|(folder, _)| folder.canonicalize().is_ok_and(|folder| here.starts_with(folder)));
-        let (folder, package) = around.max_by_key(|(folder, _)| folder.components().count())?;
-        let whole = self.packages.len() == 1 || (*folder == self.root && !self.usual.is_empty());
-        (!whole).then(|| package.name.clone())
+            .keys()
+            .filter(|folder| folder.canonicalize().is_ok_and(|folder| here.starts_with(folder)));
+        around.max_by_key(|folder| folder.components().count())
     }
 
     /// The options that give this build of the package in this folder again. A package without features
     /// runs alone, which is quicker.
     pub fn again(&self, folder: &Path, build: &str) -> Vec<String> {
         if self.has_features(folder) {
-            return self.again_with_all(build);
+            return self.again_with_all(folder, build);
         }
-        let alone = ["-p".into(), self.packages[folder].id.clone()];
-        with(&alone, build)
+        self.with(vec!["-p".into(), self.packages[folder].id.clone()], build)
     }
 
     /// The same with every package that was there. It can matter to one without features too: cargo
     /// also shares those of the crates that they depend on.
-    pub fn again_with_all(&self, build: &str) -> Vec<String> {
-        with(&self.every_crate, build)
+    pub fn again_with_all(&self, folder: &Path, build: &str) -> Vec<String> {
+        let mut packages = self.every_crate.clone();
+        if !self.plain(folder).is_empty() {
+            packages.extend(["-p".into(), self.packages[folder].id.clone()]);
+        }
+        self.with(packages, build)
     }
 
-    /// The manifest to run these options from. Some projects have cargo turn on the features of that
-    /// package only.
-    pub fn manifest<'a>(&self, words: impl IntoIterator<Item = &'a str>) -> PathBuf {
-        let asked = Options::read(words).packages;
-        let one = self.packages.iter().find(|(_, one)| asked.len() == 1 && asked.contains(&one.name));
-        one.map_or(&self.root, |(folder, _)| folder).join("Cargo.toml")
+    // A build says itself which packages it had, unless these are all.
+    fn with(&self, packages: Vec<String>, build: &str) -> Vec<String> {
+        let mut options = Options::read(build.split_whitespace());
+        let manifest = options.manifest.take().unwrap_or_else(|| "Cargo.toml".into());
+        let mut words = vec!["--manifest-path".into(), self.root.join(manifest).to_string_lossy().into()];
+        if !options.workspace && options.packages.is_empty() {
+            words.extend(packages);
+        }
+        words.extend(options.write().split_whitespace().map(String::from));
+        words
+    }
+
+    /// Whether a run with these options builds the package in this folder.
+    pub fn takes<'a>(&self, folder: &Path, words: impl IntoIterator<Item = &'a str>) -> bool {
+        let (options, package) = (Options::read(words), &self.packages[folder]);
+        let is_it = |name: &String| *name == package.name || *name == package.id;
+        let is_other = |name: &String| self.packages.values().any(|one| *name == one.name || *name == one.id);
+        // Cargo knows more ways to name a package, so one that isn't known here may be this one.
+        (options.workspace && !options.exclude.iter().any(is_it))
+            || options.packages.iter().any(|name| is_it(name) || !is_other(name))
     }
 
     // Cargo shares the features of the packages that it builds together. Where there are none, it
@@ -180,7 +197,8 @@ impl Project {
             Some((package, name)) => named(package).is_none_or(|package| package.features.contains_key(name)),
             None => self.packages.values().any(|package| package.features.contains_key(feature)),
         };
-        options.packages.iter().all(|name| !is_name(name) || named(name).is_some())
+        options.manifest.is_none_or(|manifest| self.root.join(manifest).exists())
+            && options.packages.iter().all(|name| !is_name(name) || named(name).is_some())
             && options.features.iter().all(feature)
     }
 

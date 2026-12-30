@@ -136,12 +136,11 @@ pub fn count_all(project: &Project) -> Result<Found, String> {
 /// The same for some test files, which may have no tests left, built again as they were.
 pub fn count_again(project: &Project, options: &[String], files: &BTreeSet<&str>) -> Result<Found, String> {
     let words = || options.iter().map(String::as_str);
-    let mut args = vec!["--manifest-path".into(), project.manifest(words()).to_string_lossy().into_owned()];
-    args.extend(options.iter().cloned());
+    let mut args = options.to_vec();
     let wanted: Vec<_> = files.iter().map(|file| &project.programs[*file]).collect();
     // Another package that is built with these may have a test of the same name.
     let mut refused = BTreeSet::new();
-    for program in project.programs.values() {
+    for program in project.programs.values().filter(|one| project.takes(&one.folder, words())) {
         let on = project.enabled(&program.folder, words());
         let lacking = program.picks.iter().filter(|pick| !pick.features.is_subset(&on));
         refused.extend(lacking.map(Pick::name));

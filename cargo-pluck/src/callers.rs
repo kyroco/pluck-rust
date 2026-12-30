@@ -52,8 +52,9 @@ pub fn from_map(project: &Project, asked: &str) -> Result<ExitCode, String> {
     }
     for ((build, options), files) in &runs {
         let mut found = cargo::count_again(project, options, files)?;
-        let all = project.again_with_all(build);
-        if !found.good && *options != all && project.packages.len() > 1 {
+        let folder = files.first().map(|file| &project.programs[*file].folder);
+        let all = folder.map(|folder| project.again_with_all(folder, build));
+        if let Some(all) = all.filter(|all| !found.good && all != options && project.packages.len() > 1) {
             eprintln!("\nThe same with all the crates that it was mapped with:");
             found = cargo::count_again(project, &all, files)?;
         }
