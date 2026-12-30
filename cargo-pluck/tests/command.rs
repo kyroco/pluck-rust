@@ -109,8 +109,20 @@ fn shows_who_calls_what() {
                    tests/right.rs the_shops_own_program_counts\n";
     assert!(said.contains(callers), "{said}");
 
+    // Another crate's function, and a set-up that tests share: each test ran it for itself.
+    let (_, said) = pluck(&["callers", "take", "--test", "right"]);
+    let callers = "\nTests that call bank::take: 2\n  \
+                   tests/right.rs the_receipt_says_what_you_paid\n  \
+                   tests/right.rs the_shops_own_program_counts\n";
+    assert!(said.contains(callers), "{said}");
+    let (_, said) = pluck(&["callers", "bank::open", "--test", "right"]);
+    let callers = "\nTests that call bank::open: 2\n  \
+                   tests/right.rs an_empty_cart_costs_nothing\n  \
+                   tests/right.rs the_receipt_says_what_you_paid\n";
+    assert!(said.contains(callers), "{said}");
+
     let (_, said) = pluck(&["itall"]);
-    assert!(said.contains("cargo pluck mapped 10 functions and 11 tests."), "{said}");
+    assert!(said.contains("cargo pluck mapped 12 functions and 11 tests."), "{said}");
     assert!(said.contains("no test in this run calls: 1\n  shop::checkout::cancel\n"), "{said}");
     assert!(said.contains("the same functions: 2, in 1 group."), "{said}");
     assert!(said.contains("  2 tests run shop::cart::rounded, shop::cart::total\n"), "{said}");
@@ -128,7 +140,7 @@ fn refuses_new_tests() {
     // Nobody knows which file was first, so it is the one with the most tests for the function.
     let (_, said) = pluck(&["check", "--one-file"]);
     assert!(said.contains("cargo pluck refused 2:\n") && said.contains(bare), "{said}");
-    let second = "\n  tests/right.rs not_now\n    tests/right.rs:39 checks shop::checkout::refund, \
+    let second = "\n  tests/right.rs not_now\n    tests/right.rs:44 checks shop::checkout::refund, \
                   whose tests are in tests/wrong.rs. It belongs there.\n";
     assert!(said.contains(second), "{said}");
 

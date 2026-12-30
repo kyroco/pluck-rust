@@ -23,7 +23,7 @@ pub mod cart {
 
 pub mod checkout {
     pub fn receipt(prices: &[u32]) -> String {
-        format!("You paid {}", crate::cart::total(prices))
+        format!("You paid {}", bank::take(crate::cart::total(prices), 0))
     }
 
     pub fn refund(paid: u32) -> u32 {
