@@ -255,6 +255,14 @@ fn answers_from_the_map() {
     pluck(&["itall", "--workspace"]);
     let (_, said) = pluck(&["callers", "checkout::cancel"]);
     assert!(said.contains(&format!("{sleeps}.")), "{said}");
+    // It stays when a feature that it was mapped with is gone, and a line break in it does no harm.
+    fs::remove_file(MAP).unwrap();
+    pluck(&["itall", "--workspace"]);
+    pluck_with("--cfg sleepy\n", &["itall", "--workspace", "--features", "slow"]);
+    change("Cargo.toml", "slow = []", "fast = []");
+    let (_, said) = pluck(&["callers", "checkout::cancel"]);
+    assert!(said.contains("\n  tests/wrong.rs sleeps\n"), "{said}");
+    change("Cargo.toml", "fast = []", "slow = []");
     fs::remove_file(MAP).unwrap();
     pluck(&["itall", "--workspace"]);
     let (_, said) = pluck_with("--cfg sleepy", &["callers", "checkout::cancel"]);
@@ -360,7 +368,8 @@ fn answers_from_the_map() {
     change("tests/wrong.rs", "fn pays_back()", "// Changed.\nfn pays_back()");
     let (good, said) = pluck(&["callers", "checkout::refund"]);
     assert!(!good && said.contains("--profile=ci") && said.contains("remove"), "{said}");
-    // The other builds of the file still answer.
+    // The other builds of the file still answer, also when they are up to date by then.
+    let (_, said) = pluck(&["callers", "checkout::refund"]);
     assert!(
         said.contains("\n  tests/wrong.rs pays_back (labeled)\n") && !said.contains("is current"),
         "{said}"
