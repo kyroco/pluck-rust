@@ -255,6 +255,21 @@ fn answers_from_the_map() {
     assert!(said.contains("\nThere may be another refund that no test calls."), "{said}");
     let (_, said) = pluck(&["callers", "bank::refund"]);
     assert!(said.contains("\n0 tests call bank::refund.") && !said.contains("another"), "{said}");
+
+    // A project may say which crates cargo takes, since not every one can be built everywhere.
+    let other = Path::new(SHOP).join("other");
+    fs::create_dir_all(other.join("src")).unwrap();
+    fs::write(other.join("Cargo.toml"), "[package]\nname = \"other\"\nedition = \"2021\"\n").unwrap();
+    fs::write(other.join("src/lib.rs"), "compile_error!(\"not here\");\n").unwrap();
+    let (members, fewer) =
+        ("members = [\"bank\"]", "members = [\"bank\", \"other\"]\ndefault-members = [\".\"]");
+    change("Cargo.toml", members, fewer);
+    fs::remove_file(MAP).unwrap();
+    let (_, said) = pluck(&["callers", "checkout::refund"]);
+    assert!(said.contains("\n1 test calls shop::checkout::refund.\n"), "{said}");
+    assert!(said.contains(" may call it too: bank/src/lib.rs, other/src/lib.rs.\n"), "{said}");
+    change("Cargo.toml", fewer, members);
+    fs::remove_dir_all(other).unwrap();
 }
 
 fn refuses_new_tests() {
