@@ -1,5 +1,6 @@
 //! `cargo pluck` runs a project's tests and shows which function each one runs.
 
+mod build;
 mod callers;
 mod cargo;
 mod labels;

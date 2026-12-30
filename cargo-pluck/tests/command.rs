@@ -216,6 +216,8 @@ fn answers_from_the_map() {
 
     // A run without the feature says nothing about it.
     change("tests/wrong.rs", "// Changed.\n", "");
+    let (_, said) = pluck(&["callers", "bank::open"]);
+    assert!(said.contains("\nSome tests were mapped with `--features=slow`, so run it"), "{said}");
     pluck(&["itall", "--test", "wrong"]);
     let (_, said) = pluck(&["callers", "checkout::cancel"]);
     assert!(said.contains(waits), "{said}");

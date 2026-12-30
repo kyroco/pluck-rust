@@ -45,11 +45,13 @@ pub struct Map {
     /// The file of each test program that ran, and whether some of its tests were left out because
     /// of what `cargo test` was asked for.
     pub programs: BTreeMap<String, bool>,
+    /// What `cargo test` was asked for.
+    pub asked: Vec<String>,
 }
 
 impl Map {
-    pub fn read(folder: &Path, project: &Project) -> Result<Self, String> {
-        let mut map = Map::default();
+    pub fn read(folder: &Path, project: &Project, asked: &[String]) -> Result<Self, String> {
+        let mut map = Map { asked: asked.to_vec(), ..Map::default() };
         let mut started: BTreeMap<String, usize> = BTreeMap::new();
         let ours = |name: &str| project.crates.contains(home(name)) && !in_tests(name);
         for file in fs::read_dir(folder).map_err(|why| why.to_string())?.flatten() {
@@ -95,7 +97,9 @@ impl Map {
         }
         // `--lib` leaves out the tests of a program with the library's name.
         for (file, left_out) in &mut map.programs {
-            *left_out |= project.programs.get(file).is_some_and(|program| started[file] < program.usual);
+            let Some(program) = project.programs.get(file) else { continue };
+            let package = &project.packages[&program.folder];
+            *left_out |= started[file] < program.usual(&package.enabled(&package.build(asked)));
         }
         map.tests.sort_by(|a, b| (&a.file, &a.name).cmp(&(&b.file, &b.name)));
         Ok(map)

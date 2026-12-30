@@ -1,7 +1,7 @@
 //! What cargo is asked to do: name the project, build its test programs, and start each of them
 //! through this program.
 
-use crate::{map::Map, run};
+use crate::{build::Package, map::Map, run};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -30,8 +30,8 @@ pub struct Project {
     pub files: BTreeMap<(String, String), String>,
     /// What can hold tests, by that source file.
     pub programs: BTreeMap<String, Program>,
-    /// The folder of each package, and those of the project's packages that it depends on.
-    pub packages: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    /// By the folder of each.
+    pub packages: BTreeMap<PathBuf, Package>,
     // What to tell cargo to take every crate, or those that `default-members` names when the project
     // sets it. The others may be of a kind that can't be built here.
     every_crate: Vec<String>,
@@ -45,20 +45,36 @@ pub struct Program {
     pub folder: PathBuf,
     /// The source file of each, and whether it sits beside the library as a test does.
     pub sources: BTreeMap<PathBuf, bool>,
-    // What to tell cargo to test each of these alone, and the features without which it refuses.
-    picks: Vec<(Vec<String>, String)>,
-    /// How many of these cargo tests unless it is told otherwise.
-    pub usual: usize,
+    picks: Vec<Pick>,
+}
+
+struct Pick {
+    // What to tell cargo to test this one alone.
+    args: Vec<String>,
+    // The features without which cargo refuses it.
+    features: BTreeSet<String>,
+    // Whether cargo tests it unless it is told otherwise.
+    usual: bool,
 }
 
 impl Program {
-    /// What to tell cargo to test these again, and the features they need. One that needs none is
-    /// tested without those that do, as cargo does when nobody asks for features.
-    pub fn again(&self) -> (Vec<String>, String) {
-        let without = self.picks.iter().any(|(_, features)| features.is_empty());
-        let picks = self.picks.iter().filter(|(_, features)| features.is_empty() == without);
-        let features: Vec<_> = picks.clone().map(|(_, features)| features.as_str()).collect();
-        (picks.flat_map(|(pick, _)| pick.clone()).collect(), features.join(" ").trim().to_string())
+    /// How many of these cargo tests with these features on, unless it is told otherwise.
+    pub fn usual(&self, on: &BTreeSet<String>) -> usize {
+        self.picks.iter().filter(|pick| pick.usual && pick.features.is_subset(on)).count()
+    }
+
+    /// What to tell cargo to test these again as they were built. Those that need more features are
+    /// left out, as cargo does, unless there is no other.
+    pub fn again(&self, package: &Package, build: &str) -> (Vec<String>, Vec<String>) {
+        let on = package.enabled(build);
+        let mut options: Vec<String> = build.split_whitespace().map(String::from).collect();
+        let mut picks: Vec<_> = self.picks.iter().filter(|pick| pick.features.is_subset(&on)).collect();
+        if picks.is_empty() {
+            picks = self.picks.iter().collect();
+            let features: Vec<_> = picks.iter().flat_map(|pick| pick.features.iter().cloned()).collect();
+            options.push(format!("--features={}", features.join(",")));
+        }
+        (picks.into_iter().flat_map(|pick| pick.args.clone()).collect(), options)
     }
 }
 
@@ -107,15 +123,12 @@ pub fn count_all(project: &Project) -> Result<Found, String> {
 pub fn count_again(
     project: &Project,
     package: &Path,
-    features: &str,
+    options: &[String],
     picks: &[String],
 ) -> Result<Found, String> {
     let manifest = package.join("Cargo.toml").to_string_lossy().into_owned();
-    let mut args = vec!["--manifest-path".into(), manifest];
-    if !features.is_empty() {
-        args.extend(["--features".into(), features.into()]);
-    }
-    find(project, &[&args, picks].concat(), RUN)
+    let args = ["--manifest-path".into(), manifest];
+    find(project, &[&args, options, picks].concat(), RUN)
 }
 
 /// The project's functions, without running a test.
@@ -153,7 +166,7 @@ fn find(project: &Project, args: &[String], role: &str) -> Result<Found, String>
             .env("CARGO_BUILD_BUILD_DIR", &project.build);
     }
     let status = cargo.status().map_err(|why| format!("cargo: {why}"))?;
-    Ok(Found { map: Map::read(&run, project)?, good: status.success() })
+    Ok(Found { map: Map::read(&run, project, args)?, good: status.success() })
 }
 
 fn me() -> Result<PathBuf, String> {
@@ -204,7 +217,9 @@ pub fn project() -> Result<Project, String> {
         let folder = folder(&package);
         let needs = all(&package["dependencies"]);
         let needs = needs.iter().filter_map(|one| folders.get(one["name"].as_str()?).cloned());
-        project.packages.insert(folder.clone(), needs.collect());
+        let features = serde_json::from_value(package["features"].clone()).unwrap_or_default();
+        let known = Package { name: text(&package["name"]), needs: needs.collect(), features };
+        project.packages.insert(folder.clone(), known);
 
         for target in all(&package["targets"]) {
             let name = text(&target["name"]);
@@ -227,9 +242,8 @@ pub fn project() -> Result<Project, String> {
                 "test" | "bench" | "example" | "bin" => vec![format!("--{kind}"), name],
                 _ => vec!["--lib".into()],
             };
-            let features: Vec<_> = all(&target["required-features"]).iter().map(text).collect();
-            program.usual += usize::from(target["test"] == true && features.is_empty());
-            program.picks.push((pick, features.join(" ")));
+            let features = all(&target["required-features"]).iter().map(text).collect();
+            program.picks.push(Pick { args: pick, features, usual: target["test"] == true });
         }
     }
     Ok(project)

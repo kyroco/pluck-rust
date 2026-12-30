@@ -2,7 +2,7 @@
 //! of date run again.
 
 use crate::{
-    cargo::{self, Found, Project},
+    cargo::{self, Found, Program, Project},
     count,
     map::named,
     saved::{self, Lines},
@@ -24,13 +24,15 @@ pub fn from_map(project: &Project, asked: &str) -> Result<ExitCode, String> {
     let mut good = true;
 
     // What cargo is to run: the whole project, or the test files of each package.
-    let mut runs: BTreeMap<(&Path, String), Vec<String>> = BTreeMap::new();
+    let mut runs: BTreeMap<(&Path, Vec<String>), Vec<String>> = BTreeMap::new();
     let functions = called(&lines, asked);
     for (file, line) in &lines {
         if line.fingerprint != prints[file] && functions.iter().any(|name| line.calls(name)) {
             let program = &project.programs[file];
-            let (picks, features) = program.again();
-            runs.entry((&program.folder, features)).or_default().extend(picks);
+            for (build, _) in line.builds.iter().filter(|(_, print)| **print != prints[file]) {
+                let (picks, options) = program.again(&project.packages[&program.folder], build);
+                runs.entry((&program.folder, options)).or_default().extend(picks);
+            }
         }
     }
     let nothing = lines.is_empty();
@@ -50,8 +52,8 @@ pub fn from_map(project: &Project, asked: &str) -> Result<ExitCode, String> {
         };
         known = Some(found.map.functions);
     }
-    for ((package, features), picks) in &runs {
-        if keep(cargo::count_again(project, package, features, picks)?)?.is_none() {
+    for ((package, options), picks) in &runs {
+        if keep(cargo::count_again(project, package, options, picks)?)?.is_none() {
             return Ok(ExitCode::FAILURE);
         }
     }
@@ -109,8 +111,9 @@ fn answer(project: &Project, function: &str, lines: &Lines, prints: &BTreeMap<St
         };
         group.push(file.as_str());
     }
+    let is_usual = |program: &Program| program.usual(&project.packages[&program.folder].enabled("")) > 0;
     let new =
-        project.programs.iter().filter(|(file, program)| program.usual > 0 && !lines.contains_key(*file));
+        project.programs.iter().filter(|(file, program)| is_usual(program) && !lines.contains_key(*file));
     unknown.extend(new.map(|(file, _)| file.as_str()));
     unknown.sort_unstable();
 
@@ -137,6 +140,14 @@ fn answer(project: &Project, function: &str, lines: &Lines, prints: &BTreeMap<St
             (_, 1) => "`cargo pluck itall` brings the whole map up to date.".into(),
             _ => "`cargo pluck itall --workspace` brings the whole map up to date.".into(),
         });
+        let stale = lines.iter().flat_map(|(file, line)| {
+            line.builds.iter().filter(|(build, print)| !build.is_empty() && **print != prints[file])
+        });
+        let builds: BTreeSet<_> = stale.map(|(build, _)| format!("`{build}`")).collect();
+        if !builds.is_empty() {
+            let builds = builds.into_iter().collect::<Vec<_>>().join(" or ");
+            doubts.push(format!("Some tests were mapped with {builds}, so run it with that too."));
+        }
     }
     doubts.iter().for_each(|doubt| out += &format!("\n{doubt}\n"));
     out
