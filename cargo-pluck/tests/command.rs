@@ -176,15 +176,16 @@ fn answers_from_the_map() {
         let files = ["src/lib.rs", "tests/right.rs", "tests/wrong.rs"];
         files.into_iter().filter(|file| said.contains(&format!("{file} ("))).collect::<Vec<_>>()
     };
+    let map = ["bank/src/lib.rs", "src/lib.rs", "tests/right.rs", "tests/wrong.rs"];
     let refunds = "\n1 test calls shop::checkout::refund. The map is current.\n  \
                    tests/wrong.rs refunds (labeled)\n";
 
-    // S5: with no map, all the tests run.
+    // S5: with no map, all the tests run, also those of the other crates.
     fs::remove_file(format!("{BUILT}/pluck/map.jsonl")).unwrap();
     let (_, said) = pluck(&["callers", "checkout::refund"]);
     assert!(said.contains(refunds), "{said}");
     assert_eq!(started(&said), ["src/lib.rs", "tests/right.rs", "tests/wrong.rs"], "{said}");
-    assert_eq!(saved().len(), 3);
+    assert_eq!(saved().keys().collect::<Vec<_>>(), map);
 
     // S1: nothing changed, so no test runs.
     let (good, said) = pluck(&["callers", "checkout::refund"]);
@@ -220,9 +221,39 @@ fn answers_from_the_map() {
     // S3: code that the test file runs changed, in another crate.
     change("bank/src/lib.rs", "balance.saturating_sub(amount)", "balance - amount.min(balance)");
     let (_, said) = pluck(&["callers", "bank::take"]);
-    assert!(said.contains("\n2 tests call bank::take.\n  tests/right.rs the_receipt"), "{said}");
-    assert_eq!(started(&said), ["tests/right.rs"], "{said}");
+    let takes = "\n3 tests call bank::take.\n  bank/src/lib.rs tests::takes_no_more_than_there_is\n";
+    assert!(said.contains(takes), "{said}");
+    assert!(!started(&said).contains(&"tests/wrong.rs"), "{said}");
     change("tests/wrong.rs", "fn pays_back()", "fn refunds()");
+
+    // The same when it is a file that tests share, which cargo takes for one more test file.
+    let shared = Path::new(SHOP).join("tests/shared.rs");
+    fs::write(&shared, "").unwrap();
+    change("tests/right.rs", "// Made by", "mod shared;\n\n// Made by");
+    pluck(&["itall", "--workspace", "--", "--include-ignored"]);
+    fs::write(&shared, "// Changed.").unwrap();
+    let (_, said) = pluck(&["callers", "bank::open"]);
+    assert_eq!(started(&said), ["tests/right.rs"], "{said}");
+    fs::remove_file(shared).unwrap();
+    change("tests/right.rs", "mod shared;\n\n", "");
+
+    // What a run leaves out stays in the map, and the answer says that it may be old.
+    change("tests/right.rs", "fn not_now() {}", "fn not_now() {\n    checkout::cancel();\n}");
+    pluck(&["itall", "--workspace", "--", "--include-ignored"]);
+    change("tests/right.rs", "// Made by", "// Made  by");
+    let (_, said) = pluck(&["callers", "checkout::cancel"]);
+    assert!(said.contains("\n1 test calls shop::checkout::cancel.\n  tests/right.rs not_now\n"), "{said}");
+    assert!(said.contains("\nNot every test ran in these"), "{said}");
+    change("tests/right.rs", "fn not_now() {\n    checkout::cancel();\n}", "fn not_now() {}");
+    change("tests/right.rs", "// Made  by", "// Made by");
+
+    // Another function of the same name, which no test calls.
+    change("bank/src/lib.rs", "pub fn open", "pub fn refund() {}\n\npub fn open");
+    let (_, said) = pluck(&["callers", "refund"]);
+    assert!(
+        said.contains("\n0 tests call bank::refund.") && said.contains(" shop::checkout::refund."),
+        "{said}"
+    );
 }
 
 fn refuses_new_tests() {

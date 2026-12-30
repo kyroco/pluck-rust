@@ -2,3 +2,11 @@
 name = "bank"
 version = "0.1.0"
 edition = "2021"
+
+[features]
+till = []
+
+# Cargo leaves this out, and refuses it when it is named without the feature.
+[[bin]]
+name = "bank"
+required-features = ["till"]
