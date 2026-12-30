@@ -261,10 +261,24 @@ fn answers_from_the_map() {
         "    #[cfg(feature = \"extra\")]\n    #[test]\n    fn closes() {\n        super::open(0);\n    }\n\n";
     let takes = "    #[test]\n    fn takes_no_more";
     change("bank/src/lib.rs", takes, &format!("{closes}{takes}"));
+    // It refuses the name of a test that lacks a feature, also in a crate that nobody asked about.
+    let same_name = Path::new(SHOP).join("bank/tests");
+    fs::create_dir(&same_name).unwrap();
+    fs::write(same_name.join("right.rs"), "").unwrap();
+    let needs = "\n[[test]]\nname = \"right\"\nrequired-features = [\"till\"]\n";
+    change("bank/Cargo.toml", "\n[[bin]]", &format!("{needs}\n[[bin]]"));
     pluck(&["itall", "--workspace"]);
     change("bank/src/lib.rs", "fn closes()", "// Changed.\n    fn closes()");
     let (_, said) = pluck(&["callers", "bank::open"]);
     assert!(said.contains("\n  bank/src/lib.rs tests::closes\n"), "{said}");
+    assert!(said.contains("\n  tests/right.rs an_empty_cart_costs_nothing\n"), "{said}");
+    // It has no tests, so once it has run there is nothing more to say about it.
+    assert!(said.contains(" keeps them out of a plain build: bank/tests/right.rs."), "{said}");
+    pluck(&["itall", "-p", "bank", "--features", "till"]);
+    let (_, said) = pluck(&["callers", "bank::open"]);
+    assert!(!said.contains(" keeps them out of a plain build"), "{said}");
+    fs::remove_dir_all(same_name).unwrap();
+    change("bank/Cargo.toml", needs, "");
     change("bank/src/lib.rs", "// Changed.\n    ", "");
     change("bank/src/lib.rs", closes, "");
     change("bank/Cargo.toml", "\nextra = []", "");
@@ -353,6 +367,10 @@ fn answers_from_the_map() {
     assert!(said.contains("\nThere may be another refund, which is not in the map."), "{said}");
     assert!(said.contains(" may call it too: bank/src/lib.rs, other/src/lib.rs.\n"), "{said}");
     assert!(!said.contains("--workspace"), "{said}");
+    // A crate that is left out has no other plain build than its own.
+    pluck(&["itall", "-p", "bank"]);
+    let (_, said) = pluck(&["callers", "checkout::refund"]);
+    assert!(!said.contains("were mapped only with"), "{said}");
     let (good, said) = pluck(&["callers", "other::far"]);
     assert!(!good && said.contains("cargo pluck callers other::far -p"), "{said}");
     change("Cargo.toml", fewer, members);
