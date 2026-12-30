@@ -96,13 +96,18 @@ pub fn words(build: &str) -> Vec<String> {
     build.split_whitespace().map(plain).collect()
 }
 
-/// A build as someone would type it.
+/// A build as someone would type it: its options, or all of the command when something is set before it.
 pub fn shown(build: &str) -> String {
     let quoted = |word: String| match word.split_once('=') {
         Some((option, value)) if value.contains([' ', '\x1f', '"']) => format!("{option}='{value}'"),
         _ => word,
     };
-    words(build).into_iter().map(quoted).collect::<Vec<_>>().join(" ")
+    let (set, mut words): (Vec<_>, Vec<_>) =
+        words(build).into_iter().map(quoted).partition(|word| !word.starts_with('-'));
+    if !set.is_empty() {
+        words.splice(0..0, set.into_iter().chain(["cargo pluck itall".into()]));
+    }
+    words.join(" ")
 }
 
 /// Whether what has this name outside the command can change which tests there are.
@@ -238,18 +243,18 @@ impl Project {
         !self.usual.is_empty() && !self.usual.contains(folder)
     }
 
-    /// Whether the project still has the packages and the features of this build.
-    pub fn has(&self, build: &str) -> bool {
-        let options = Options::of(build);
+    /// What is left of this build without the packages and the features that the project no longer has.
+    pub fn left(&self, build: &str) -> String {
+        let mut options = Options::of(build);
         let named = |name: &str| self.packages.values().find(|package| package.name == name);
         // A package can also be named by an address or with a version, which cargo looks into.
         let is_name = |name: &str| !name.contains(['/', '@', '#', '*', '?', '[']);
-        let feature = |feature: &String| match feature.split_once('/') {
+        options.packages.retain(|name| !is_name(name) || named(name).is_some());
+        options.features.retain(|feature| match feature.split_once('/') {
             Some((package, name)) => named(package).is_none_or(|package| package.features.contains_key(name)),
             None => self.packages.values().any(|package| package.features.contains_key(feature)),
-        };
-        options.packages.iter().all(|name| !is_name(name) || named(name).is_some())
-            && options.features.iter().all(feature)
+        });
+        options.write()
     }
 
     /// The features of a package that are surely on with these options. Other packages may turn on

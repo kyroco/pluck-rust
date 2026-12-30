@@ -56,6 +56,7 @@ pub fn from_map(project: &Project, asked: &str) -> Result<ExitCode, String> {
         };
         known = Some(found.map.functions);
     }
+    let (mut answers, mut broken) = (runs.is_empty(), false);
     for ((build, options), files) in &runs {
         let mut found = cargo::count_again(project, options, files)?;
         let folder = files.first().map(|file| &project.programs[*file].folder);
@@ -64,17 +65,23 @@ pub fn from_map(project: &Project, asked: &str) -> Result<ExitCode, String> {
             eprintln!("\nThe same with all the crates that it was mapped with:");
             found = cargo::count_again(project, &all, files)?;
         }
-        if keep(found, build)?.is_none() {
-            if !build.is_empty() {
-                eprintln!(
-                    "\nThese ran with the options that they were mapped with: {}\nIf those no longer \
-                     work, remove {} and ask again.",
-                    build::shown(build),
-                    saved::path(project).display()
-                );
-            }
-            return Ok(ExitCode::FAILURE);
+        // One that no longer compiles doesn't keep the others from answering.
+        if keep(found, build)?.is_some() {
+            answers = true;
+            continue;
         }
+        broken = true;
+        if !build.is_empty() {
+            eprintln!(
+                "\nThese ran with the options that they were mapped with: {}\nIf those no longer work, \
+                 remove {} and ask again.",
+                build::shown(build),
+                saved::path(project).display()
+            );
+        }
+    }
+    if !answers {
+        return Ok(ExitCode::FAILURE);
     }
     if nothing || !runs.is_empty() {
         lines = saved::read(project);
@@ -109,7 +116,7 @@ pub fn from_map(project: &Project, asked: &str) -> Result<ExitCode, String> {
             "\nThere may be another {last}, which is not in the map. To see it, ask for its whole name."
         );
     }
-    Ok(if good { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+    Ok(if good && !broken { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
 fn called<'a>(lines: &'a Lines, asked: &str) -> BTreeSet<&'a str> {

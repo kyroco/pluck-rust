@@ -190,7 +190,8 @@ fn find(project: &Project, args: &[String], role: &str, only: &str) -> Result<Fo
         picks.contains(&arg.split('=').next().unwrap_or(arg))
     });
     // What was set outside the command when these were mapped comes first.
-    let (set, args) = args.split_at(args.iter().take_while(|arg| !arg.starts_with('-')).count());
+    let set = args.iter().take_while(|arg| !only.is_empty() && !arg.starts_with('-')).count();
+    let (set, args) = args.split_at(set);
     let mut cargo = cargo();
     if !only.is_empty() {
         let ours = env::vars_os().map(|(name, _)| name);

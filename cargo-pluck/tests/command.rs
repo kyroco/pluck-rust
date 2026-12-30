@@ -231,7 +231,7 @@ fn answers_from_the_map() {
     pluck(&["itall", "--workspace"]);
     change("Cargo.toml", "fast = []", "slow = []");
     let (_, said) = pluck(&["callers", "checkout::cancel"]);
-    assert!(said.contains(both), "{said}");
+    assert!(said.contains("\n  tests/wrong.rs idles\n  tests/wrong.rs waits\n"), "{said}");
     // Without a plain build, the answer says so.
     fs::remove_file(MAP).unwrap();
     pluck(&["itall", "--workspace", "--features", "slow"]);
@@ -447,7 +447,7 @@ fn answers_from_the_map() {
     assert!(!said.contains("bank/src/lib.rs"), "{said}");
     // A word is for `cargo test`, which runs the tests with that name.
     let (_, said) = pluck(&["callers", "checkout::refund", "empty_cart"]);
-    assert!(said.contains("0 tests call shop::checkout::refund"), "{said}");
+    assert!(said.contains("\nTests that call shop::checkout::refund: 0\n"), "{said}");
     fs::remove_file(MAP).unwrap();
     let (_, said) = pluck(&["callers", "refund"]);
     assert!(said.contains("\n1 test calls shop::checkout::refund.\n"), "{said}");

@@ -19,18 +19,21 @@ use std::{
 };
 
 /// What each build of a test file found.
+#[derive(Default)]
 pub struct Line {
     pub builds: BTreeMap<String, Found>,
+    // Those with a package or a feature that the project doesn't have now. Another branch may.
+    gone: BTreeMap<String, Found>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Found {
     /// That of the last run of the whole file.
     pub fingerprint: String,
     pub tests: BTreeMap<String, Calls>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Calls {
     pub functions: BTreeSet<String>,
     pub labels: BTreeSet<String>,
@@ -93,29 +96,37 @@ impl Line {
         let file = line["file"].as_str()?.to_string();
         let folder = &project.programs.get(&file)?.folder;
         let Some(written) = line["builds"].as_object() else {
-            return Some((file, Self { builds: BTreeMap::from([(String::new(), Found::read(&line)?)]) }));
+            let builds = BTreeMap::from([(String::new(), Found::read(&line)?)]);
+            return Some((file, Self { builds, ..Self::default() }));
         };
-        let mut builds = BTreeMap::new();
+        let mut found = Self::default();
         for (build, of) in written {
+            let there = project.left(build) == *build;
+            let builds = if there { &mut found.builds } else { &mut found.gone };
             builds.insert(build.clone(), Found::read(of)?);
         }
-        // What was built with something that is gone runs as a plain build does.
-        let gone: Vec<_> = builds.keys().filter(|build| !project.has(build)).cloned().collect();
-        for build in gone {
-            let of = builds.remove(&build)?;
-            if builds.is_empty() {
-                builds.insert(project.plain(folder), Found { fingerprint: String::new(), ..of });
+        // What was built with something that is gone runs with the rest of it, or as a plain build does.
+        for (build, of) in &found.gone {
+            let mut left = project.left(build);
+            if !left.contains("--features=") {
+                if !found.builds.is_empty() {
+                    continue;
+                }
+                left = project.plain(folder);
             }
+            let old = || Found { fingerprint: String::new(), ..of.clone() };
+            found.builds.entry(left).or_insert_with(old);
         }
-        Some((file, Self { builds }))
+        Some((file, found))
     }
 
     fn write(&self, file: &str) -> String {
         let mut line = self.whole().write();
         line["file"] = json!(file);
         line["setup_all"] = json!([]);
-        if self.builds.keys().any(|build| !build.is_empty()) {
-            line["builds"] = self.builds.iter().map(|(build, of)| (build.clone(), of.write())).collect();
+        if self.builds.keys().chain(self.gone.keys()).any(|build| !build.is_empty()) {
+            line["builds"] =
+                self.builds.iter().chain(&self.gone).map(|(build, of)| (build.clone(), of.write())).collect();
         }
         format!("{line}\n")
     }
@@ -157,8 +168,8 @@ pub fn save(
     for (file, left_out) in &map.programs {
         let Some(print) = prints.get(file) else { continue };
         let build = build(&project.programs[file].folder);
-        let line = lines.entry(file.clone()).or_insert_with(|| Line { builds: BTreeMap::new() });
-        let found = line.builds.entry(build).or_default();
+        let line = lines.entry(file.clone()).or_default();
+        let found = line.builds.entry(build.clone()).or_default();
         let (ignored, ran): (Vec<&Test>, _) =
             map.tests.iter().filter(|test| test.file == *file).partition(|test| test.result == "ignored");
         // What a test that was left out called stays, and is as current as it was.
@@ -175,6 +186,11 @@ pub fn save(
             let calls = found.tests.entry(test.name.clone()).or_default();
             calls.functions.extend(test.calls.iter().cloned());
             calls.labels.extend(test.labels.iter().map(|label| label.function.clone()));
+        }
+        // A crate that was left out of the plain run since has another plain build now.
+        let folder = &project.programs[file].folder;
+        if !found.fingerprint.is_empty() && project.is_plain(folder, &build) {
+            line.builds.retain(|one, _| *one == build || !project.is_plain(folder, one));
         }
     }
     let text: String = lines.iter().map(|(file, line)| line.write(file)).collect();
