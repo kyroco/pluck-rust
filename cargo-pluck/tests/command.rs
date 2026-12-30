@@ -532,12 +532,17 @@ fn refuses_new_tests() {
     fs::write(Path::new(SHOP).join("tests/new.rs"), new).unwrap();
     let (good, said) = pluck(&["check"]);
     assert!(!good && said.contains("cargo pluck refused 1:\n\n  tests/new.rs bare\n"), "{said}");
-    let (_, said) = pluck(&["check", "--one-file"]);
-    assert!(said.contains("cargo pluck refused 2:\n"), "{said}");
-    assert!(
-        said.contains("\n  tests/new.rs elsewhere\n    tests/new.rs:4 checks shop::cart::total"),
-        "{said}"
-    );
+    let second = "\n  tests/new.rs elsewhere\n    tests/new.rs:4 checks shop::cart::total, \
+                  whose tests are in tests/right.rs. It belongs there.\n";
+    let refuses_both = || {
+        let (_, said) = pluck(&["check", "--one-file"]);
+        assert!(said.contains("cargo pluck refused 2:\n") && said.contains(second), "{said}");
+    };
+    refuses_both();
+    // An old test needs no date, so a clone with no history will do.
+    git(&["add", "tests/new.rs"], "");
+    git(&["commit", "-qm", "new"], "2022-01-01T12:00:00Z");
+    in_a_shallow_clone(refuses_both);
 }
 
 // The shop with only its last commit, for a while.
