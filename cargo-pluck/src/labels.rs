@@ -107,18 +107,25 @@ pub fn check(map: &Map, root: &Path, one_file: bool) -> (bool, String) {
             )
         })
         .collect();
+    let mut unsure = None;
     if one_file {
-        refused.extend(second_files(map, root, new));
+        let (second, history_too_short) = second_files(map, root, new);
+        refused.extend(second);
+        unsure = history_too_short;
     }
-    if refused.is_empty() {
+    if refused.is_empty() && unsure.is_none() {
         return (true, format!("\nTests checked: {}\n", map.tests.len()));
     }
-    let mut out = format!("\ncargo pluck refused {}:\n", refused.len());
-    refused.iter().for_each(|one| out += &format!("\n  {one}\n"));
-    if old.is_empty() {
+    let mut out = String::new();
+    if !refused.is_empty() {
+        out += &format!("\ncargo pluck refused {}:\n", refused.len());
+        refused.iter().for_each(|one| out += &format!("\n  {one}\n"));
+    }
+    if !refused.is_empty() && old.is_empty() {
         out += "\nTo leave the tests you already have alone, run this once and commit the file it writes:\n\n    \
                 cargo pluck check --write-old-tests\n";
     }
+    out += &unsure.unwrap_or_default();
     (false, out)
 }
 
@@ -160,25 +167,45 @@ fn section(heading: &str, lines: &[String], shown: usize) -> String {
     out
 }
 
-fn second_files(map: &Map, root: &Path, new: impl Fn(&Test) -> bool) -> Vec<String> {
+// The tests that are not in their function's file, and what to say when the git history is too short
+// to tell which file that is.
+fn second_files(map: &Map, root: &Path, new: impl Fn(&Test) -> bool) -> (Vec<String>, Option<String>) {
     let mut functions: BTreeMap<&str, Vec<(&Test, &Label)>> = BTreeMap::new();
     for (test, label) in labels(map) {
         functions.entry(&label.function).or_default().push((test, label));
     }
-    let mut refused = vec![];
+    let (mut refused, mut unsure) = (vec![], None);
     for (function, tests) in functions {
-        let mut files: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+        let mut files: BTreeMap<&str, Vec<&(&Test, &Label)>> = BTreeMap::new();
         tests.iter().for_each(|one| files.entry(one.1.file()).or_default().push(one));
         if files.len() < 2 {
             continue;
         }
         // The file that had a test for the function first: one with an old test, then the earliest
         // as git remembers it. Without git's answer it is the file with the most of them.
-        let home = files
-            .iter()
+        let all_new = |tests: &[&(&Test, &Label)]| tests.iter().all(|(test, _)| new(test));
+        let no_old = files.values().all(|tests| all_new(tests));
+        let may_be_home = || files.iter().filter(|(_, tests)| no_old || !all_new(tests));
+
+        // A shallow clone gives every older line the date of its oldest commit, so a new test could
+        // be refused by a wrong date. A line that is not committed yet is the latest, whatever the
+        // others are.
+        let is_committed =
+            |tests: &[&(&Test, &Label)]| tests.iter().any(|(_, label)| committed(root, &label.place));
+        if may_be_home().count() > 1
+            && tests.iter().any(|(test, _)| new(test))
+            && shallow(root)
+            && may_be_home().filter(|(_, tests)| is_committed(tests)).count() > 1
+        {
+            // The first function is enough, since the same command helps them all.
+            unsure.get_or_insert_with(|| history_too_short(function, files.keys()));
+            continue;
+        }
+
+        let home = may_be_home()
             .min_by_key(|(file, tests)| {
                 let first = tests.iter().map(|(_, label)| written_at(root, &label.place)).min();
-                (tests.iter().all(|(test, _)| new(test)), first, usize::MAX - tests.len(), **file)
+                (first, usize::MAX - tests.len(), **file)
             })
             .map(|(file, _)| *file)
             .unwrap_or_default();
@@ -190,24 +217,49 @@ fn second_files(map: &Map, root: &Path, new: impl Fn(&Test) -> bool) -> Vec<Stri
             ));
         }
     }
-    refused
+    (refused, unsure)
+}
+
+fn history_too_short<'a>(function: &str, files: impl Iterator<Item = &'a &'a str>) -> String {
+    let files: String = files.map(|file| format!("    {file}\n")).collect();
+    format!(
+        "\ncargo pluck can't tell which file the tests for {function} belong in, because this clone \
+         has only part of the git history. They are in:\n\n{files}\n\
+         Fetch the rest of the history, then run the check again:\n\n    \
+         git fetch --unshallow\n\n\
+         In GitHub Actions, set fetch-depth: 0 on actions/checkout.\n"
+    )
+}
+
+fn shallow(root: &Path) -> bool {
+    git(root, &["rev-parse", "--is-shallow-repository"]).trim() == "true"
+}
+
+// Git gives a line that is not committed yet a commit of zeros.
+fn committed(root: &Path, place: &str) -> bool {
+    let said = blame(root, place);
+    let commit = said.split(' ').next().unwrap_or_default();
+    !commit.trim_start_matches('0').is_empty()
 }
 
 // When the label was written, or the end of time when git can't tell.
 fn written_at(root: &Path, place: &str) -> u64 {
+    let said = blame(root, place);
+    let time = said.lines().find_map(|line| line.strip_prefix("author-time ")?.parse().ok());
+    time.unwrap_or(u64::MAX)
+}
+
+fn blame(root: &Path, place: &str) -> String {
     let (file, line) = place.rsplit_once(':').unwrap_or((place, "1"));
-    Command::new("git")
-        .args(["blame", "--porcelain", "-L", &format!("{line},{line}"), "--", file])
-        .current_dir(root)
-        // In a git hook, this would make git take the folder for the top of the repository.
-        .env_remove("GIT_DIR")
-        .output()
-        .ok()
-        .and_then(|out| {
-            let said = String::from_utf8_lossy(&out.stdout).into_owned();
-            said.lines().find_map(|line| line.strip_prefix("author-time ")?.parse().ok())
-        })
-        .unwrap_or(u64::MAX)
+    git(root, &["blame", "--porcelain", "-L", &format!("{line},{line}"), "--", file])
+}
+
+// What git says, or nothing when it can't.
+fn git(root: &Path, args: &[&str]) -> String {
+    let mut git = Command::new("git");
+    // In a git hook, this would make git take the folder for the top of the repository.
+    let out = git.args(args).current_dir(root).env_remove("GIT_DIR").output();
+    out.map(|out| String::from_utf8_lossy(&out.stdout).into_owned()).unwrap_or_default()
 }
 
 #[cfg(test)]
