@@ -3,9 +3,13 @@
 use pluck_rust::{checks, unlabeled};
 use shop::{cart, checkout, dearest, Basket, Weigh};
 
+// Made by whichever test needs it first.
+static ACCOUNT: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| bank::open(3));
+
 #[checks(cart::total)]
 #[test]
 fn an_empty_cart_costs_nothing() {
+    assert_eq!(*ACCOUNT, 3);
     assert_eq!(cart::total(&[]), 0);
 }
 
@@ -17,6 +21,7 @@ fn another_thread_counts() {
 
 #[test]
 fn the_receipt_says_what_you_paid() {
+    assert_eq!(*ACCOUNT, 3);
     assert_eq!(checkout::receipt(&[1, 2]), "You paid 3");
 }
 

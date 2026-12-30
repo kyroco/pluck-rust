@@ -3,7 +3,11 @@ name = "shop"
 version = "0.1.0"
 edition = "2021"
 
+[dependencies]
+bank = { path = "bank" }
+
 [dev-dependencies]
 pluck-rust = { path = "../../../pluck-rust" }
 
 [workspace]
+members = ["bank"]

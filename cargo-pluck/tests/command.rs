@@ -1,9 +1,10 @@
 //! Runs the built command on a copy of the small project beside this file.
 
-use std::{env, fs, path::Path, process::Command};
+use std::{collections::BTreeMap, env, fs, path::Path, process::Command};
 
 const SHOP: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/shop");
 const BUILT: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/built");
+const MAP: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/built/pluck/map.jsonl");
 const TRACE: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/trace");
 
 fn pluck(args: &[&str]) -> (bool, String) {
@@ -34,7 +35,7 @@ fn copy(from: &Path, to: &Path) {
 #[pluck_rust::unlabeled("runs the built program, and calls no function itself")]
 #[test]
 fn the_shop() {
-    let _ = (fs::remove_dir_all(SHOP), fs::remove_file(TRACE));
+    let _ = (fs::remove_dir_all(SHOP), fs::remove_file(TRACE), fs::remove_file(MAP));
     copy(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/shop")), Path::new(SHOP));
     let manifest = Path::new(SHOP).join("Cargo.toml");
     let here = concat!(env!("CARGO_MANIFEST_DIR"), "/../pluck-rust");
@@ -44,6 +45,8 @@ fn the_shop() {
     lists_the_labels_and_runs_nothing();
     fails_a_wrong_label_and_leaves_the_program_alone();
     shows_who_calls_what();
+    keeps_one_map_of_every_test_file();
+    answers_from_the_map();
     refuses_new_tests();
 }
 
@@ -109,14 +112,172 @@ fn shows_who_calls_what() {
                    tests/right.rs the_shops_own_program_counts\n";
     assert!(said.contains(callers), "{said}");
 
+    // Another crate's function, and a set-up that tests share: each test ran it for itself.
+    let (_, said) = pluck(&["callers", "take", "--test", "right"]);
+    let callers = "\nTests that call bank::take: 2\n  \
+                   tests/right.rs the_receipt_says_what_you_paid\n  \
+                   tests/right.rs the_shops_own_program_counts\n";
+    assert!(said.contains(callers), "{said}");
+    let (_, said) = pluck(&["callers", "bank::open", "--test", "right"]);
+    let callers = "\nTests that call bank::open: 2\n  \
+                   tests/right.rs an_empty_cart_costs_nothing\n  \
+                   tests/right.rs the_receipt_says_what_you_paid\n";
+    assert!(said.contains(callers), "{said}");
+
     let (_, said) = pluck(&["itall"]);
-    assert!(said.contains("cargo pluck mapped 10 functions and 11 tests."), "{said}");
+    assert!(said.contains("cargo pluck mapped 12 functions and 11 tests."), "{said}");
     assert!(said.contains("no test in this run calls: 1\n  shop::checkout::cancel\n"), "{said}");
     assert!(said.contains("the same functions: 2, in 1 group."), "{said}");
     assert!(said.contains("  2 tests run shop::cart::rounded, shop::cart::total\n"), "{said}");
 
     let (good, said) = pluck(&["callers", "cart::gone"]);
     assert!(!good && said.contains("this project has no function cart::gone"), "{said}");
+}
+
+// The line of each test file in the saved map.
+fn saved() -> BTreeMap<String, serde_json::Value> {
+    let text = fs::read_to_string(MAP).unwrap();
+    let lines = text.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
+    lines.map(|line| (line["file"].as_str().unwrap().to_string(), line)).collect()
+}
+
+fn change(file: &str, from: &str, to: &str) {
+    let file = Path::new(SHOP).join(file);
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.contains(from), "{text}");
+    fs::write(file, text.replacen(from, to, 1)).unwrap();
+}
+
+// OSS-30 S4
+fn keeps_one_map_of_every_test_file() {
+    let (good, said) = pluck(&["itall"]);
+    assert!(good || said.contains("never_refunds"), "{said}");
+    let before = saved();
+    assert_eq!(before.keys().collect::<Vec<_>>(), ["src/lib.rs", "tests/right.rs", "tests/wrong.rs"]);
+    let receipt = &before["tests/right.rs"]["tests"]["the_receipt_says_what_you_paid"];
+    assert!(receipt.as_array().unwrap().contains(&"bank::take".into()), "{receipt}");
+
+    let refund = "assert_eq!(checkout::refund(1), 1);";
+    change("tests/wrong.rs", refund, "checkout::cancel();");
+    pluck(&["itall", "--test", "wrong"]);
+    let mut later = saved();
+    let wrong = later.insert("tests/wrong.rs".into(), before["tests/wrong.rs"].clone()).unwrap();
+    assert_eq!(later, before);
+    assert_eq!(wrong["tests"]["refunds"], serde_json::json!(["shop::checkout::cancel"]));
+
+    // One test of the file: the others keep what they called.
+    pluck(&["itall", "--test", "wrong", "--", "never_refunds"]);
+    assert_eq!(saved()["tests/wrong.rs"], wrong);
+    change("tests/wrong.rs", "checkout::cancel();", refund);
+}
+
+// OSS-9. Cargo names each test program that it starts.
+fn answers_from_the_map() {
+    let started = |said: &str| {
+        let files = ["src/lib.rs", "tests/right.rs", "tests/wrong.rs"];
+        files.into_iter().filter(|file| said.contains(&format!("{file} ("))).collect::<Vec<_>>()
+    };
+    let map = ["bank/src/lib.rs", "src/lib.rs", "tests/right.rs", "tests/wrong.rs"];
+    let refunds = "\n1 test calls shop::checkout::refund. The map is current.\n  \
+                   tests/wrong.rs refunds (labeled)\n";
+
+    // S5: with no map, all the tests run, also those of the other crates.
+    fs::remove_file(MAP).unwrap();
+    let (_, said) = pluck(&["callers", "checkout::refund"]);
+    assert!(said.contains(refunds), "{said}");
+    assert_eq!(started(&said), ["src/lib.rs", "tests/right.rs", "tests/wrong.rs"], "{said}");
+    assert_eq!(saved().keys().collect::<Vec<_>>(), map);
+
+    // S1: nothing changed, so no test runs.
+    let (good, said) = pluck(&["callers", "checkout::refund"]);
+    assert!(good && said.contains(refunds) && started(&said).is_empty(), "{said}");
+    let (good, said) = pluck(&["callers", "checkout::cancel"]);
+    assert!(good && said.contains("\n0 tests call shop::checkout::cancel. The map is current.\n"), "{said}");
+    assert!(!said.contains("test result"), "{said}");
+    let (good, said) = pluck(&["callers", "cart::gone"]);
+    assert!(!good && said.contains("this project has no function cart::gone"), "{said}");
+
+    // S2: a test file that calls it changed.
+    change("tests/wrong.rs", "fn refunds()", "fn pays_back()");
+    let (_, said) = pluck(&["callers", "checkout::refund"]);
+    assert!(said.contains(&refunds.replace("wrong.rs refunds", "wrong.rs pays_back")), "{said}");
+    assert_eq!(started(&said), ["tests/wrong.rs"], "{said}");
+
+    // S4: a test file that did not call it changed, and does now.
+    change(
+        "tests/right.rs",
+        "    assert_eq!(cart::total(&[]), 0);",
+        "    checkout::refund(cart::total(&[]));",
+    );
+    let (good, said) = pluck(&["callers", "checkout::refund"]);
+    assert!(good && started(&said).is_empty() && !said.contains("The map is current"), "{said}");
+    let named = "\n1 other test file changed since the map was saved and may call it too: tests/right.rs.\n";
+    assert!(said.contains(named), "{said}");
+    change(
+        "tests/right.rs",
+        "    checkout::refund(cart::total(&[]));",
+        "    assert_eq!(cart::total(&[]), 0);",
+    );
+
+    // S3: code that the test file runs changed, in another crate.
+    change("bank/src/lib.rs", "balance.saturating_sub(amount)", "balance - amount.min(balance)");
+    let (_, said) = pluck(&["callers", "bank::take"]);
+    let takes = "\n3 tests call bank::take.\n  bank/src/lib.rs tests::takes_no_more_than_there_is\n";
+    assert!(said.contains(takes), "{said}");
+    assert!(!started(&said).contains(&"tests/wrong.rs"), "{said}");
+    change("tests/wrong.rs", "fn pays_back()", "fn refunds()");
+
+    // The same when it is a file that tests share, which cargo takes for one more test file.
+    let shared = Path::new(SHOP).join("tests/shared.rs");
+    fs::write(&shared, "").unwrap();
+    change("tests/right.rs", "// Made by", "mod shared;\n\n// Made by");
+    pluck(&["itall", "--workspace", "--", "--include-ignored"]);
+    fs::write(&shared, "// Changed.").unwrap();
+    let (_, said) = pluck(&["callers", "bank::open"]);
+    assert_eq!(started(&said), ["tests/right.rs"], "{said}");
+    fs::remove_file(shared).unwrap();
+    change("tests/right.rs", "mod shared;\n\n", "");
+
+    // What a run leaves out stays in the map, and the answer says that it may be old.
+    change("tests/right.rs", "fn not_now() {}", "fn not_now() {\n    checkout::cancel();\n}");
+    pluck(&["itall", "--workspace", "--", "--include-ignored"]);
+    change("tests/right.rs", "// Made by", "// Made  by");
+    let (_, said) = pluck(&["callers", "checkout::cancel"]);
+    assert!(said.contains("\n1 test calls shop::checkout::cancel.\n  tests/right.rs not_now\n"), "{said}");
+    assert!(said.contains("\nNot every test ran in these"), "{said}");
+    change("tests/right.rs", "fn not_now() {\n    checkout::cancel();\n}", "fn not_now() {}");
+    change("tests/right.rs", "// Made  by", "// Made by");
+
+    // Another function of the same name, which no test calls, is not kept quiet.
+    change("bank/src/lib.rs", "pub fn open", "pub fn refund() {}\n\npub fn open");
+    let (_, said) = pluck(&["callers", "refund"]);
+    assert!(said.contains(" shop::checkout::refund."), "{said}");
+    assert!(said.contains("\nThere may be another refund, which is not in the map."), "{said}");
+    let (_, said) = pluck(&["callers", "bank::refund"]);
+    assert!(said.contains("\n0 tests call bank::refund.") && !said.contains("another"), "{said}");
+
+    // A project may say which crates cargo takes, since not every one can be built everywhere.
+    let other = Path::new(SHOP).join("other");
+    fs::create_dir_all(other.join("src")).unwrap();
+    fs::write(other.join("Cargo.toml"), "[package]\nname = \"other\"\nedition = \"2021\"\n").unwrap();
+    fs::write(
+        other.join("src/lib.rs"),
+        "pub fn far() {}\npub fn refund() {}\ncompile_error!(\"not here\");\n",
+    )
+    .unwrap();
+    let (members, fewer) =
+        ("members = [\"bank\"]", "members = [\"bank\", \"other\"]\ndefault-members = [\".\"]");
+    change("Cargo.toml", members, fewer);
+    fs::remove_file(MAP).unwrap();
+    let (_, said) = pluck(&["callers", "refund"]);
+    assert!(said.contains("\n1 test calls shop::checkout::refund.\n"), "{said}");
+    assert!(said.contains("\nThere may be another refund, which is not in the map."), "{said}");
+    assert!(said.contains(" may call it too: bank/src/lib.rs, other/src/lib.rs.\n"), "{said}");
+    assert!(!said.contains("--workspace"), "{said}");
+    let (good, said) = pluck(&["callers", "other::far"]);
+    assert!(!good && said.contains("cargo pluck callers other::far -p"), "{said}");
+    change("Cargo.toml", fewer, members);
+    fs::remove_dir_all(other).unwrap();
 }
 
 fn refuses_new_tests() {
@@ -128,7 +289,7 @@ fn refuses_new_tests() {
     // Nobody knows which file was first, so it is the one with the most tests for the function.
     let (_, said) = pluck(&["check", "--one-file"]);
     assert!(said.contains("cargo pluck refused 2:\n") && said.contains(bare), "{said}");
-    let second = "\n  tests/right.rs not_now\n    tests/right.rs:39 checks shop::checkout::refund, \
+    let second = "\n  tests/right.rs not_now\n    tests/right.rs:44 checks shop::checkout::refund, \
                   whose tests are in tests/wrong.rs. It belongs there.\n";
     assert!(said.contains(second), "{said}");
 

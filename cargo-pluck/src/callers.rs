@@ -1,0 +1,152 @@
+//! The tests that call a function, from the saved map. Only the test files that call it and are out
+//! of date run again.
+
+use crate::{
+    cargo::{self, Found, Project},
+    count,
+    map::named,
+    saved::{self, Lines},
+    wrong,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    process::ExitCode,
+};
+
+/// How many files are named when they may be many. Those that changed are all named.
+const SHOWN: usize = 10;
+
+pub fn from_map(project: &Project, asked: &str) -> Result<ExitCode, String> {
+    let mut prints = saved::fingerprints(project);
+    let mut lines = saved::read(project);
+    let mut known = None;
+    let mut good = true;
+
+    // What cargo is to run: the whole project, or the test files of each package.
+    let mut runs: BTreeMap<(&Path, String), Vec<String>> = BTreeMap::new();
+    let functions = called(&lines, asked);
+    for (file, line) in &lines {
+        if line.fingerprint != prints[file] && functions.iter().any(|name| line.calls(name)) {
+            let program = &project.programs[file];
+            let (picks, features) = program.again();
+            runs.entry((&program.folder, features)).or_default().extend(picks);
+        }
+    }
+    let nothing = lines.is_empty();
+    let mut keep = |found: Found| -> Result<Option<Found>, String> {
+        if !found.good {
+            return Ok(None);
+        }
+        let wrong = wrong(&found.map);
+        print!("{wrong}");
+        good &= wrong.is_empty() && found.map.tests.iter().all(|test| test.result != "failed");
+        saved::save(project, &found.map, &prints)?;
+        Ok(Some(found))
+    };
+    if nothing {
+        let Some(found) = keep(cargo::count_all(project)?)? else {
+            return Ok(ExitCode::FAILURE);
+        };
+        known = Some(found.map.functions);
+    }
+    for ((package, features), picks) in &runs {
+        if keep(cargo::count_again(project, package, features, picks)?)?.is_none() {
+            return Ok(ExitCode::FAILURE);
+        }
+    }
+    if nothing || !runs.is_empty() {
+        lines = saved::read(project);
+        prints = saved::fingerprints(project);
+    }
+
+    let mut functions = called(&lines, asked);
+    if functions.is_empty() && known.is_none() {
+        let found = cargo::names(project)?;
+        if !found.good {
+            return Ok(ExitCode::FAILURE);
+        }
+        known = Some(found.map.functions);
+    }
+    let last = asked.rsplit("::").next().unwrap_or(asked);
+    functions.extend(named(known.iter().flatten(), asked));
+    if functions.is_empty() && project.sets_default && saved::written(project, last) > 0 {
+        return Err(format!(
+            "the crates in this project's default-members have no function {asked}. For one of another \
+             crate, name that crate too: cargo pluck callers {asked} -p <crate>"
+        ));
+    }
+    if functions.is_empty() {
+        return Err(format!("this project has no function {asked}"));
+    }
+    functions.iter().for_each(|function| print!("{}", answer(project, function, &lines, &prints)));
+    // The map has no function that no test calls, and one of those may be meant too.
+    let whole = functions.contains(asked);
+    let all_known = known.is_some() && !project.sets_default;
+    if !all_known && !whole && saved::written(project, last) > functions.len() {
+        println!(
+            "\nThere may be another {last}, which is not in the map. To see it, ask for its whole name."
+        );
+    }
+    Ok(if good { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+fn called<'a>(lines: &'a Lines, asked: &str) -> BTreeSet<&'a str> {
+    named(lines.values().flat_map(saved::Line::functions), asked)
+}
+
+fn answer(project: &Project, function: &str, lines: &Lines, prints: &BTreeMap<String, String>) -> String {
+    let (mut old, mut changed, mut code, mut unknown) = (vec![], vec![], vec![], vec![]);
+    for (file, line) in lines.iter().filter(|(file, line)| line.fingerprint != prints[*file]) {
+        let group = if line.calls(function) {
+            &mut old
+        } else if line.fingerprint.is_empty() {
+            &mut unknown
+        } else if saved::same_file(&line.fingerprint, &prints[file]) {
+            &mut code
+        } else {
+            &mut changed
+        };
+        group.push(file.as_str());
+    }
+    let new =
+        project.programs.iter().filter(|(file, program)| program.usual > 0 && !lines.contains_key(*file));
+    unknown.extend(new.map(|(file, _)| file.as_str()));
+    unknown.sort_unstable();
+
+    let mut doubts = vec![];
+    if !old.is_empty() {
+        doubts.push(format!(
+            "Not every test ran in these, or they changed meanwhile, so more tests may call it: {}. \
+ An ignored test needs `cargo pluck itall -- --include-ignored`.",
+            old.join(", ")
+        ));
+    }
+    doubts.extend(may_call(&changed, ["changed since the map was saved"; 2], changed.len()));
+    doubts.extend(may_call(&unknown, ["is not in the map yet", "are not in the map yet"], SHOWN));
+    doubts.extend(may_call(&code, ["ran code that changed since the map was saved"; 2], SHOWN));
+
+    let tests = saved::tests(lines, function);
+    let calls = if tests.len() == 1 { "calls" } else { "call" };
+    let current = if doubts.is_empty() { " The map is current." } else { "" };
+    let mut out = format!("\n{} {calls} {function}.{current}\n", count(tests.len(), "test"));
+    tests.iter().for_each(|test| out += &format!("  {test}\n"));
+    if !doubts.is_empty() {
+        doubts.push(match (project.sets_default, project.packages.len()) {
+            (true, _) => "`cargo pluck itall -p` with the name of a crate brings its part up to date.".into(),
+            (_, 1) => "`cargo pluck itall` brings the whole map up to date.".into(),
+            _ => "`cargo pluck itall --workspace` brings the whole map up to date.".into(),
+        });
+    }
+    doubts.iter().for_each(|doubt| out += &format!("\n{doubt}\n"));
+    out
+}
+
+fn may_call(files: &[&str], [one, many]: [&str; 2], shown: usize) -> Option<String> {
+    let why = if files.len() == 1 { format!("file {one}") } else { format!("files {many}") };
+    let more = files.len().saturating_sub(shown);
+    let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+    let named = files.iter().take(shown).copied().collect::<Vec<_>>().join(", ");
+    (!files.is_empty())
+        .then(|| format!("{} other test {why} and may call it too: {named}{more}.", files.len()))
+}
