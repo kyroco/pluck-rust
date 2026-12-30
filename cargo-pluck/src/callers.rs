@@ -68,13 +68,19 @@ pub fn from_map(project: &Project, asked: &str) -> Result<ExitCode, String> {
         }
         known = Some(found.map.functions);
     }
+    let last = asked.rsplit("::").next().unwrap_or(asked);
     functions.extend(named(known.iter().flatten(), asked));
+    if functions.is_empty() && project.sets_default && saved::written(project, last) > 0 {
+        return Err(format!(
+            "the crates in this project's default-members have no function {asked}. For one of another \
+             crate, name that crate too: cargo pluck callers {asked} -p <crate>"
+        ));
+    }
     if functions.is_empty() {
         return Err(format!("this project has no function {asked}"));
     }
     functions.iter().for_each(|function| print!("{}", answer(project, function, &lines, &prints)));
     // The map has no function that no test calls, and one of those may be meant too.
-    let last = asked.rsplit("::").next().unwrap_or(asked);
     let whole = functions.contains(asked);
     if known.is_none() && !whole && saved::written(project, last) > functions.len() {
         println!("\nThere may be another {last} that no test calls. To see it, ask for its whole name.");
@@ -123,8 +129,11 @@ fn answer(project: &Project, function: &str, lines: &Lines, prints: &BTreeMap<St
     let mut out = format!("\n{} {calls} {function}.{current}\n", count(tests.len(), "test"));
     tests.iter().for_each(|test| out += &format!("  {test}\n"));
     if !doubts.is_empty() {
-        let all = if project.packages.len() > 1 { " --workspace" } else { "" };
-        doubts.push(format!("`cargo pluck itall{all}` brings the whole map up to date."));
+        doubts.push(match (project.sets_default, project.packages.len()) {
+            (true, _) => "`cargo pluck itall -p` with the name of a crate brings its part up to date.".into(),
+            (_, 1) => "`cargo pluck itall` brings the whole map up to date.".into(),
+            _ => "`cargo pluck itall --workspace` brings the whole map up to date.".into(),
+        });
     }
     doubts.iter().for_each(|doubt| out += &format!("\n{doubt}\n"));
     out

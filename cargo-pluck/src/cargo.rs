@@ -32,6 +32,10 @@ pub struct Project {
     pub programs: BTreeMap<String, Program>,
     /// The folder of each package, and those of the project's packages that it depends on.
     pub packages: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    // What to tell cargo to take every crate, or those that `default-members` names when the project
+    // sets it. The others may be of a kind that can't be built here.
+    every_crate: Vec<String>,
+    pub sets_default: bool,
 }
 
 /// The targets that share a name in one package, such as a library and its program.
@@ -96,7 +100,7 @@ pub fn count(project: &Project, args: &[String]) -> Result<Found, String> {
 
 /// The same for the whole project.
 pub fn count_all(project: &Project) -> Result<Found, String> {
-    count(project, &project.every_crate())
+    count(project, &project.every_crate)
 }
 
 /// The same for some test files of one package, which may have no tests left.
@@ -116,21 +120,7 @@ pub fn count_again(
 
 /// The project's functions, without running a test.
 pub fn names(project: &Project) -> Result<Found, String> {
-    find(project, &project.every_crate(), NAMES)
-}
-
-impl Project {
-    // Every crate, unless the project says which ones cargo takes when it isn't told. The others may
-    // be of a kind that can't be built here.
-    fn every_crate(&self) -> Vec<String> {
-        let manifest = fs::read_to_string(self.root.join("Cargo.toml")).unwrap_or_default();
-        let chosen = manifest.lines().any(|line| line.trim_start().starts_with("default-members"));
-        if chosen {
-            vec![]
-        } else {
-            vec!["--workspace".into()]
-        }
-    }
+    find(project, &project.every_crate, NAMES)
 }
 
 fn find(project: &Project, args: &[String], role: &str) -> Result<Found, String> {
@@ -193,7 +183,15 @@ pub fn project() -> Result<Project, String> {
         files: BTreeMap::new(),
         programs: BTreeMap::new(),
         packages: BTreeMap::new(),
+        every_crate: vec!["--workspace".into()],
+        sets_default: false,
     };
+    let manifest = fs::read_to_string(project.root.join("Cargo.toml")).unwrap_or_default();
+    if manifest.lines().any(|line| line.trim_start().starts_with("default-members")) {
+        let chosen = all(&data["workspace_default_members"]);
+        project.every_crate = chosen.iter().flat_map(|id| ["-p".into(), text(id)]).collect();
+        project.sets_default = true;
+    }
     let folder = |package: &Value| {
         let manifest = PathBuf::from(text(&package["manifest_path"]));
         manifest.parent().unwrap_or(&manifest).to_path_buf()

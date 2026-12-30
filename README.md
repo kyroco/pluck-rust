@@ -201,7 +201,7 @@ cargo pluck callers cart::total
 
 Two of the tests in `tests/right.rs` never mention `cart::total`. One calls `checkout::receipt`, and the other starts the shop's own program.
 
-The answer comes from [the saved map](#the-saved-map). The first time there is no map, so all the tests of the workspace run and it is saved. If your workspace sets `default-members`, only their tests run, and the test files of the other crates are named. After that, only the test files that call the function and are out of date run again. A file is out of date when it changed, or when code that its tests can run did.
+The answer comes from [the saved map](#the-saved-map). The first time there is no map, so all the tests of the workspace run and it is saved. If your workspace sets `default-members`, only their tests run, and the test files of the other crates are named. For a function of another crate, name that crate too: `cargo pluck callers tools::clean -p tools`. After that, only the test files that call the function and are out of date run again. A file is out of date when it changed, or when code that its tests can run did.
 
 A test file that didn't call the function may do so since you changed it. It isn't run, and it is named:
 
