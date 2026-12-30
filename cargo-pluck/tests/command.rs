@@ -8,7 +8,12 @@ const MAP: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/built/pluck/map.jsonl")
 const TRACE: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/trace");
 
 fn pluck(args: &[&str]) -> (bool, String) {
-    run(Command::new(env!("CARGO_BIN_EXE_cargo-pluck")).arg("pluck").args(args))
+    pluck_with("", args)
+}
+
+fn pluck_with(flags: &str, args: &[&str]) -> (bool, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-pluck"));
+    run(command.env("RUSTFLAGS", flags).arg("pluck").args(args))
 }
 
 fn run(command: &mut Command) -> (bool, String) {
@@ -214,14 +219,46 @@ fn answers_from_the_map() {
     let (_, said) = pluck(&["callers", "checkout::cancel"]);
     assert!(said.contains(waits) && said.contains("\n  tests/wrong.rs waits\n"), "{said}");
     assert_eq!(started(&said), ["tests/wrong.rs"], "{said}");
-    // A plain build may have tests that this one hasn't.
-    assert!(
-        said.contains("\nSome test files were mapped only with `--package=shop --features=slow`."),
-        "{said}"
-    );
+    // The plain build of the file is still in the map, and only that one has this test.
+    let idles = "#[cfg(not(feature = \"slow\"))]\n#[test]\nfn idles() {\n    checkout::cancel();\n}\n\n";
+    let changed = slow.replace("fn waits", "// Changed.\nfn waits");
+    change("tests/wrong.rs", &changed, &format!("{idles}{changed}"));
+    let (_, said) = pluck(&["callers", "checkout::cancel"]);
+    let both = "\n2 tests call shop::checkout::cancel. The map is current.\n  tests/wrong.rs idles\n  tests/wrong.rs waits\n";
+    assert!(said.contains(both), "{said}");
+    // Without it, the answer says so.
+    fs::remove_file(MAP).unwrap();
+    pluck(&["itall", "--workspace", "--features", "slow"]);
+    let (_, said) = pluck(&["callers", "checkout::cancel"]);
+    let only = "\nSome test files were mapped only with `--features=slow`.";
+    assert!(said.contains(waits) && !said.contains("is current.") && said.contains(only), "{said}");
+    change("tests/wrong.rs", idles, "");
+
+    // So does what `RUSTFLAGS` turns on, whoever asks.
+    let cfg = "#[cfg(sleepy)]\n#[test]\nfn sleeps() {\n    checkout::cancel();\n}\n\n";
+    change("tests/wrong.rs", &changed, &format!("{cfg}{changed}"));
+    fs::remove_file(MAP).unwrap();
+    pluck_with("--cfg sleepy", &["itall", "--workspace"]);
+    change("tests/wrong.rs", "fn sleeps()", "// Changed.\nfn sleeps()");
+    let sleeps = "\n1 test calls shop::checkout::cancel. The map is current";
+    let (_, said) = pluck(&["callers", "checkout::cancel"]);
+    let only = "\nSome test files were mapped only with `RUSTFLAGS='--cfg sleepy'`.";
+    assert!(said.contains(sleeps) && !said.contains("is current.") && said.contains(only), "{said}");
+    let (_, said) = pluck_with("--cfg sleepy", &["callers", "checkout::cancel"]);
+    assert!(said.contains(&format!("{sleeps}.")) && started(&said).is_empty(), "{said}");
+    pluck(&["itall", "--workspace"]);
+    let (_, said) = pluck(&["callers", "checkout::cancel"]);
+    assert!(said.contains(&format!("{sleeps}.")), "{said}");
+    fs::remove_file(MAP).unwrap();
+    pluck(&["itall", "--workspace"]);
+    let (_, said) = pluck_with("--cfg sleepy", &["callers", "checkout::cancel"]);
+    assert!(said.contains("\n0 tests call") && !said.contains("is current."), "{said}");
+    change("tests/wrong.rs", &cfg.replace("fn sleeps", "// Changed.\nfn sleeps"), "");
+    pluck(&["itall", "--workspace"]);
+    pluck(&["itall", "--test", "wrong", "--features", "slow"]);
 
     // A run without the feature says nothing about it.
-    change("tests/wrong.rs", "// Changed.\n", "");
+    change("tests/wrong.rs", "// Changed.\nfn waits()", "fn waits()");
     let (_, said) = pluck(&["callers", "bank::open"]);
     assert!(
         said.contains("\nSome tests were mapped with `--package=shop --features=slow`, so run it"),
