@@ -41,12 +41,21 @@ pub struct Program {
     pub folder: PathBuf,
     /// The source file of each, and whether it sits beside the library as a test does.
     pub sources: BTreeMap<PathBuf, bool>,
-    /// What to tell cargo to test these alone.
-    pub picks: Vec<String>,
+    // What to tell cargo to test each of these alone, and the features without which it refuses.
+    picks: Vec<(Vec<String>, String)>,
     /// How many of these cargo tests unless it is told otherwise.
     pub usual: usize,
-    /// Cargo tests the package when it isn't told which.
-    pub is_default: bool,
+}
+
+impl Program {
+    /// What to tell cargo to test these again, and the features they need. One that needs none is
+    /// tested without those that do, as cargo does when nobody asks for features.
+    pub fn again(&self) -> (Vec<String>, String) {
+        let without = self.picks.iter().any(|(_, features)| features.is_empty());
+        let picks = self.picks.iter().filter(|(_, features)| features.is_empty() == without);
+        let features: Vec<_> = picks.clone().map(|(_, features)| features.as_str()).collect();
+        (picks.flat_map(|(pick, _)| pick.clone()).collect(), features.join(" ").trim().to_string())
+    }
 }
 
 /// What a run found, and whether cargo was content with it.
@@ -86,17 +95,23 @@ pub fn count(project: &Project, args: &[String]) -> Result<Found, String> {
 }
 
 /// The same for some test files of one package, which may have no tests left.
-pub fn count_again(project: &Project, package: &Path, picks: Vec<String>) -> Result<Found, String> {
-    find(project, &[in_package(package), picks].concat(), RUN)
+pub fn count_again(
+    project: &Project,
+    package: &Path,
+    features: &str,
+    picks: &[String],
+) -> Result<Found, String> {
+    let manifest = package.join("Cargo.toml").to_string_lossy().into_owned();
+    let mut args = vec!["--manifest-path".into(), manifest];
+    if !features.is_empty() {
+        args.extend(["--features".into(), features.into()]);
+    }
+    find(project, &[&args, picks].concat(), RUN)
 }
 
 /// The project's functions, without running a test.
 pub fn names(project: &Project) -> Result<Found, String> {
-    find(project, &[], NAMES)
-}
-
-fn in_package(folder: &Path) -> Vec<String> {
-    vec!["--manifest-path".into(), folder.join("Cargo.toml").to_string_lossy().into_owned()]
+    find(project, &["--workspace".into()], NAMES)
 }
 
 fn find(project: &Project, args: &[String], role: &str) -> Result<Found, String> {
@@ -160,14 +175,18 @@ pub fn project() -> Result<Project, String> {
         programs: BTreeMap::new(),
         packages: BTreeMap::new(),
     };
-    // An older cargo doesn't say which packages it tests by itself.
-    let defaults = data["workspace_default_members"].as_array();
-    for package in all(&data["packages"]) {
+    let folder = |package: &Value| {
         let manifest = PathBuf::from(text(&package["manifest_path"]));
-        let folder = manifest.parent().unwrap_or(&project.root).to_path_buf();
-        let is_default = defaults.is_none_or(|defaults| defaults.contains(&package["id"]));
-        let needs =
-            all(&package["dependencies"]).into_iter().filter_map(|one| Some(one["path"].as_str()?.into()));
+        manifest.parent().unwrap_or(&manifest).to_path_buf()
+    };
+    let packages = all(&data["packages"]);
+    // By name, since a `[patch]` can put a package of the project where another one is asked for.
+    let folders: BTreeMap<String, PathBuf> =
+        packages.iter().map(|package| (text(&package["name"]), folder(package))).collect();
+    for package in packages {
+        let folder = folder(&package);
+        let needs = all(&package["dependencies"]);
+        let needs = needs.iter().filter_map(|one| folders.get(one["name"].as_str()?).cloned());
         project.packages.insert(folder.clone(), needs.collect());
 
         for target in all(&package["targets"]) {
@@ -187,13 +206,13 @@ pub fn project() -> Result<Project, String> {
             let program = project.programs.entry(file).or_default();
             program.folder.clone_from(&folder);
             program.sources.insert(source, is_test);
-            program.picks.extend(match kind.as_str() {
+            let pick = match kind.as_str() {
                 "test" | "bench" | "example" | "bin" => vec![format!("--{kind}"), name],
                 _ => vec!["--lib".into()],
-            });
-            let needs_features = !all(&target["required-features"]).is_empty();
-            program.usual += usize::from(target["test"] == true && !needs_features);
-            program.is_default = is_default;
+            };
+            let features: Vec<_> = all(&target["required-features"]).iter().map(text).collect();
+            program.usual += usize::from(target["test"] == true && features.is_empty());
+            program.picks.push((pick, features.join(" ")));
         }
     }
     Ok(project)

@@ -4,6 +4,7 @@ use std::{collections::BTreeMap, env, fs, path::Path, process::Command};
 
 const SHOP: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/shop");
 const BUILT: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/built");
+const MAP: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/built/pluck/map.jsonl");
 const TRACE: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/trace");
 
 fn pluck(args: &[&str]) -> (bool, String) {
@@ -34,7 +35,7 @@ fn copy(from: &Path, to: &Path) {
 #[pluck_rust::unlabeled("runs the built program, and calls no function itself")]
 #[test]
 fn the_shop() {
-    let _ = (fs::remove_dir_all(SHOP), fs::remove_file(TRACE));
+    let _ = (fs::remove_dir_all(SHOP), fs::remove_file(TRACE), fs::remove_file(MAP));
     copy(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/shop")), Path::new(SHOP));
     let manifest = Path::new(SHOP).join("Cargo.toml");
     let here = concat!(env!("CARGO_MANIFEST_DIR"), "/../pluck-rust");
@@ -135,7 +136,7 @@ fn shows_who_calls_what() {
 
 // The line of each test file in the saved map.
 fn saved() -> BTreeMap<String, serde_json::Value> {
-    let text = fs::read_to_string(format!("{BUILT}/pluck/map.jsonl")).unwrap();
+    let text = fs::read_to_string(MAP).unwrap();
     let lines = text.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
     lines.map(|line| (line["file"].as_str().unwrap().to_string(), line)).collect()
 }
@@ -181,7 +182,7 @@ fn answers_from_the_map() {
                    tests/wrong.rs refunds (labeled)\n";
 
     // S5: with no map, all the tests run, also those of the other crates.
-    fs::remove_file(format!("{BUILT}/pluck/map.jsonl")).unwrap();
+    fs::remove_file(MAP).unwrap();
     let (_, said) = pluck(&["callers", "checkout::refund"]);
     assert!(said.contains(refunds), "{said}");
     assert_eq!(started(&said), ["src/lib.rs", "tests/right.rs", "tests/wrong.rs"], "{said}");
@@ -247,13 +248,13 @@ fn answers_from_the_map() {
     change("tests/right.rs", "fn not_now() {\n    checkout::cancel();\n}", "fn not_now() {}");
     change("tests/right.rs", "// Made  by", "// Made by");
 
-    // Another function of the same name, which no test calls.
+    // Another function of the same name, which no test calls, is not kept quiet.
     change("bank/src/lib.rs", "pub fn open", "pub fn refund() {}\n\npub fn open");
     let (_, said) = pluck(&["callers", "refund"]);
-    assert!(
-        said.contains("\n0 tests call bank::refund.") && said.contains(" shop::checkout::refund."),
-        "{said}"
-    );
+    assert!(said.contains(" shop::checkout::refund."), "{said}");
+    assert!(said.contains("\nThere may be another refund that no test calls."), "{said}");
+    let (_, said) = pluck(&["callers", "bank::refund"]);
+    assert!(said.contains("\n0 tests call bank::refund.") && !said.contains("another"), "{said}");
 }
 
 fn refuses_new_tests() {

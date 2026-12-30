@@ -24,12 +24,13 @@ pub fn from_map(project: &Project, asked: &str) -> Result<ExitCode, String> {
     let mut good = true;
 
     // What cargo is to run: the whole project, or the test files of each package.
-    let mut runs: BTreeMap<&Path, Vec<String>> = BTreeMap::new();
+    let mut runs: BTreeMap<(&Path, String), Vec<String>> = BTreeMap::new();
     let functions = called(&lines, asked);
     for (file, line) in &lines {
         if line.fingerprint != prints[file] && functions.iter().any(|name| line.calls(name)) {
             let program = &project.programs[file];
-            runs.entry(&program.folder).or_default().extend(program.picks.iter().cloned());
+            let (picks, features) = program.again();
+            runs.entry((&program.folder, features)).or_default().extend(picks);
         }
     }
     let nothing = lines.is_empty();
@@ -44,11 +45,13 @@ pub fn from_map(project: &Project, asked: &str) -> Result<ExitCode, String> {
         Ok(Some(found))
     };
     if nothing {
-        let Some(found) = keep(cargo::count(project, &[])?)? else { return Ok(ExitCode::FAILURE) };
+        let Some(found) = keep(cargo::count(project, &["--workspace".into()])?)? else {
+            return Ok(ExitCode::FAILURE);
+        };
         known = Some(found.map.functions);
     }
-    for (package, picks) in &runs {
-        if keep(cargo::count_again(project, package, picks.clone())?)?.is_none() {
+    for ((package, features), picks) in &runs {
+        if keep(cargo::count_again(project, package, features, picks)?)?.is_none() {
             return Ok(ExitCode::FAILURE);
         }
     }
@@ -70,6 +73,12 @@ pub fn from_map(project: &Project, asked: &str) -> Result<ExitCode, String> {
         return Err(format!("this project has no function {asked}"));
     }
     functions.iter().for_each(|function| print!("{}", answer(project, function, &lines, &prints)));
+    // The map has no function that no test calls, and one of those may be meant too.
+    let last = asked.rsplit("::").next().unwrap_or(asked);
+    let whole = functions.contains(asked);
+    if known.is_none() && !whole && saved::written(project, last) > functions.len() {
+        println!("\nThere may be another {last} that no test calls. To see it, ask for its whole name.");
+    }
     Ok(if good { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
@@ -91,17 +100,16 @@ fn answer(project: &Project, function: &str, lines: &Lines, prints: &BTreeMap<St
         };
         group.push(file.as_str());
     }
-    let new = project
-        .programs
-        .iter()
-        .filter(|(file, program)| program.usual > 0 && program.is_default && !lines.contains_key(*file));
+    let new =
+        project.programs.iter().filter(|(file, program)| program.usual > 0 && !lines.contains_key(*file));
     unknown.extend(new.map(|(file, _)| file.as_str()));
     unknown.sort_unstable();
 
     let mut doubts = vec![];
     if !old.is_empty() {
         doubts.push(format!(
-            "Not every test ran in these, or they changed meanwhile, so more tests may call it: {}.",
+            "Not every test ran in these, or they changed meanwhile, so more tests may call it: {}. \
+ An ignored test needs `cargo pluck itall -- --include-ignored`.",
             old.join(", ")
         ));
     }
@@ -115,7 +123,8 @@ fn answer(project: &Project, function: &str, lines: &Lines, prints: &BTreeMap<St
     let mut out = format!("\n{} {calls} {function}.{current}\n", count(tests.len(), "test"));
     tests.iter().for_each(|test| out += &format!("  {test}\n"));
     if !doubts.is_empty() {
-        doubts.push("`cargo pluck itall` brings the whole map up to date.".into());
+        let all = if project.packages.len() > 1 { " --workspace" } else { "" };
+        doubts.push(format!("`cargo pluck itall{all}` brings the whole map up to date."));
     }
     doubts.iter().for_each(|doubt| out += &format!("\n{doubt}\n"));
     out

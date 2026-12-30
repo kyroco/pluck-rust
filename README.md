@@ -201,7 +201,7 @@ cargo pluck callers cart::total
 
 Two of the tests in `tests/right.rs` never mention `cart::total`. One calls `checkout::receipt`, and the other starts the shop's own program.
 
-The answer comes from [the saved map](#the-saved-map). The first time there is no map, so all the tests run and it is saved. After that, only the test files that call the function and are out of date run again. A file is out of date when it changed, or when code that its tests can run did.
+The answer comes from [the saved map](#the-saved-map). The first time there is no map, so all the tests of the workspace run and it is saved. After that, only the test files that call the function and are out of date run again. A file is out of date when it changed, or when code that its tests can run did.
 
 A test file that didn't call the function may do so since you changed it. It isn't run, and it is named:
 
@@ -212,8 +212,10 @@ A test file that didn't call the function may do so since you changed it. It isn
 
 1 other test file changed since the map was saved and may call it too: tests/wrong.rs.
 
-`cargo pluck itall` brings the whole map up to date.
+`cargo pluck itall --workspace` brings the whole map up to date.
 ```
+
+An ignored test is in the map once you ran `cargo pluck itall -- --include-ignored`. When its file is out of date, the answer keeps it and says that not every test ran.
 
 To run the tests each time, and only some of them, say which: `cargo pluck callers cart::total --test right`. That neither reads the map nor changes it.
 
@@ -258,11 +260,11 @@ It has one line of JSON for each test file, in the format that Pluck for Elixir 
 ```
 
 - `file` is the test program's own file. The unit tests of a library are all under its `src/lib.rs`, whatever file they are in.
-- `fingerprint` changes when the test file does, or code that its tests can run. It is empty when only some of the file's tests have run.
+- `fingerprint` changes when the test file does, or code that its tests can run. It is empty when only some of the file's tests have run, or when one was left out and what it called is old.
 - `tests` has the functions that each test calls, in every crate of the project, and `labels` those that it names.
 - `setup_all` is always empty. Rust has no such thing: what tests share, such as a `LazyLock`, runs again for each test that needs it, and counts for that test.
 
-The code that a test can run is its own crate, and your project's crates that this one depends on. A change to any `.rs` file in them makes the test file out of date, even a comment. So does a change to a file that tests share, such as `tests/common/mod.rs`. A change to anything else, such as a setting, a template, SQL or a new version of a dependency, doesn't show.
+The code that a test can run is its own crate, and your project's crates that this one depends on. A change to any `.rs` file in them makes the test file out of date, even a comment. So does a change to a file that tests share, such as `tests/common.rs` or `tests/common/mod.rs`. A change to anything else, such as a setting, a template, SQL or a new version of a dependency, doesn't show.
 
 Plain `cargo test` doesn't touch the map. `cargo pluck itall` runs what `cargo test` would, and updates that part of it. In a workspace, add `--workspace` for all of it.
 
@@ -315,7 +317,7 @@ A label proves that a test runs the function. It doesn't prove that the test che
 
 - Plain `cargo test` only checks that the function exists. Run `cargo pluck` to check the labels.
 - Only your project's own functions can be followed and mapped.
-- The map holds one build of your project. A test that needs `--features` is in it when you ran `cargo pluck itall` with them, and `callers` runs without them.
+- The map holds one build of your project. A test that needs `--features` is in it when you ran `cargo pluck itall` with them, and `callers` runs without them, except for a test file that names them as its `required-features`.
 - A label names a function, and not the values it was called with.
 - A test in `tests/` can't name a function of a program, because Rust doesn't let it see one. It can name those of a library.
 - A process that is killed or aborts writes nothing down, so what it ran doesn't count.

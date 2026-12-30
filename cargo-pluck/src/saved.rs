@@ -2,7 +2,8 @@
 //! that Pluck for Elixir writes too.
 //!
 //! `labels` holds the functions that each test names. Rust has no `setup_all`, so that list is
-//! empty. A line whose fingerprint is empty holds only a part of what its file calls.
+//! empty. A line whose fingerprint is empty holds only a part of what its file calls,
+//! or some that is old.
 
 use crate::{
     cargo::{Program, Project},
@@ -11,6 +12,7 @@ use crate::{
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -96,24 +98,25 @@ pub fn save(project: &Project, map: &Map, prints: &BTreeMap<String, String>) -> 
     for (file, left_out) in &map.programs {
         let Some(print) = prints.get(file) else { continue };
         let mut line = Line { fingerprint: print.clone(), tests: BTreeMap::new() };
-        let ran = |test: &&Test| test.file == *file && test.result != "ignored";
-        for test in map.tests.iter().filter(ran) {
+        let (ignored, ran): (Vec<&Test>, _) =
+            map.tests.iter().filter(|test| test.file == *file).partition(|test| test.result == "ignored");
+        for test in ran {
             // A library and a program of one name can each have a test of the same name.
             let calls = line.tests.entry(test.name.clone()).or_default();
             calls.functions.extend(test.calls.iter().cloned());
             calls.labels.extend(test.labels.iter().map(|label| label.function.clone()));
         }
         // What the other tests called stays, and is as current as it was.
-        let old = lines.remove(file).unwrap_or_default();
+        let mut old = lines.remove(file).unwrap_or_default();
         let current = old.fingerprint == *print;
-        if *left_out && !current {
+        if !*left_out && !current {
+            old.tests.retain(|name, _| ignored.iter().any(|test| test.name == *name));
+        }
+        old.tests.retain(|name, _| !line.tests.contains_key(name));
+        if !current && (*left_out || !old.tests.is_empty()) {
             line.fingerprint.clear();
         }
-        if *left_out || current {
-            for (test, calls) in old.tests {
-                line.tests.entry(test).or_insert(calls);
-            }
-        }
+        line.tests.extend(old.tests);
         lines.insert(file.clone(), line);
     }
     let text: String = lines.iter().map(|(file, line)| line.write(file)).collect();
@@ -157,7 +160,8 @@ pub fn same_file(one: &str, other: &str) -> bool {
 
 struct Code {
     library: String,
-    /// What sits beside the package's tests and is no test file, such as `tests/common/mod.rs`.
+    /// What sits beside the package's tests and is no test file, such as `tests/common/mod.rs`, or
+    /// is part of another one, such as `tests/common.rs`.
     helpers: String,
 }
 
@@ -175,9 +179,32 @@ impl Code {
                 file == *target || home.is_some_and(|home| file.starts_with(home))
             })
         };
-        let helpers = tests.into_iter().filter(|file| !of_a_target(file)).collect();
+        let named: BTreeSet<_> = tests.iter().flat_map(|file| names_files(file)).collect();
+        let is_named = |file: &PathBuf| file.file_name().is_some_and(|name| named.contains(name));
+        let helpers = tests.into_iter().filter(|file| !of_a_target(file) || is_named(file)).collect();
         Self { library: hash(library), helpers: hash(helpers) }
     }
+}
+
+// The other files that a file brings in, with `mod common;` or by their own name in quotes.
+fn names_files(file: &Path) -> Vec<OsString> {
+    let text = fs::read_to_string(file).unwrap_or_default();
+    let modules = text.lines().filter_map(|line| line.trim().strip_suffix(';')?.rsplit_once("mod "));
+    let modules = modules.map(|(_, name)| format!("{}.rs", name.trim()));
+    let quoted = text.split('"').filter(|part| part.ends_with(".rs"));
+    let quoted = quoted.filter_map(|part| part.rsplit(['/', '\\']).next()).map(String::from);
+    modules.chain(quoted).map(OsString::from).collect()
+}
+
+/// How many functions of this name the project's code writes.
+pub fn written(project: &Project, name: &str) -> usize {
+    let mut files = BTreeSet::new();
+    project.packages.keys().for_each(|folder| rust_files(folder, &mut files));
+    let start = format!("fn {name}");
+    let ends = |rest: &&str| !rest.starts_with(|next: char| next.is_alphanumeric() || next == '_');
+    let count =
+        |file| fs::read_to_string(file).unwrap_or_default().split(&start).skip(1).filter(ends).count();
+    files.iter().map(count).sum()
 }
 
 // The folder of a test like `tests/cart/main.rs`, which brings the files beside it.
