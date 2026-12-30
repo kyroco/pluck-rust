@@ -177,7 +177,9 @@ fn answer(project: &Project, function: &str, lines: &Lines, prints: &BTreeMap<St
         doubts.push(format!("{all} brings {what} up to date."));
         let stale = builds(&|file, line| line.fingerprint != prints[file]);
         if !stale.is_empty() {
-            doubts.push(format!("Some tests were mapped with {stale}, so run it with that too."));
+            doubts.push(format!(
+                "Some tests were mapped with {stale}, so run it with that too, at the top of the project."
+            ));
         }
     } else if !other.is_empty() {
         let plain = match project.usual.is_empty() {

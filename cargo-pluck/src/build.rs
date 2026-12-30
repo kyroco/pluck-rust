@@ -64,7 +64,9 @@ impl Options {
 
     fn write(self) -> String {
         let mut words = vec![];
-        words.extend(self.manifest.map(|manifest| format!("--manifest-path={manifest}")));
+        words.extend(
+            self.manifest.map(|manifest| format!("--manifest-path={}", manifest.replace(' ', "%20"))),
+        );
         words.extend(self.workspace.then(|| "--workspace".to_string()));
         words.extend(self.exclude.iter().map(|name| format!("--exclude={name}")));
         words.extend(self.packages.iter().map(|name| format!("--package={name}")));
@@ -98,8 +100,9 @@ impl Project {
         let mut options = Options::read(asked.iter().map(String::as_str));
         let here = self.here(options.manifest.as_deref()).filter(|here| **here != self.root);
         // With the older resolver, cargo uses these options for this package and no other.
-        let own = options.all_features || options.no_default || !options.features.is_empty();
-        let within = here.filter(|_| own).and_then(|here| here.strip_prefix(&self.root).ok());
+        let given = options.all_features || options.no_default || !options.features.is_empty();
+        let within =
+            here.filter(|_| given && self.old_resolver).and_then(|here| here.strip_prefix(&self.root).ok());
         options.manifest = within.map(|folder| folder.join("Cargo.toml").to_string_lossy().into_owned());
         if options.workspace && options.exclude.is_empty() && self.usual.is_empty() {
             options.workspace = false;
@@ -153,8 +156,9 @@ impl Project {
     // A build says itself which packages it had, unless these are all.
     fn with(&self, packages: Vec<String>, build: &str) -> Vec<String> {
         let mut options = Options::read(build.split_whitespace());
-        let manifest = options.manifest.take().unwrap_or_else(|| "Cargo.toml".into());
-        let mut words = vec!["--manifest-path".into(), self.root.join(manifest).to_string_lossy().into()];
+        let own = options.manifest.take().map(|manifest| self.root.join(manifest.replace("%20", " ")));
+        let manifest = own.filter(|own| own.exists()).unwrap_or_else(|| self.root.join("Cargo.toml"));
+        let mut words = vec!["--manifest-path".into(), manifest.to_string_lossy().into()];
         if !options.workspace && options.packages.is_empty() {
             words.extend(packages);
         }
@@ -197,8 +201,7 @@ impl Project {
             Some((package, name)) => named(package).is_none_or(|package| package.features.contains_key(name)),
             None => self.packages.values().any(|package| package.features.contains_key(feature)),
         };
-        options.manifest.is_none_or(|manifest| self.root.join(manifest).exists())
-            && options.packages.iter().all(|name| !is_name(name) || named(name).is_some())
+        options.packages.iter().all(|name| !is_name(name) || named(name).is_some())
             && options.features.iter().all(feature)
     }
 

@@ -39,6 +39,8 @@ pub struct Project {
     pub usual: BTreeSet<PathBuf>,
     /// All that the project says about features. They decide which tests there are.
     pub features: String,
+    /// With this one, cargo uses `--features` and the like only for the package that it is started for.
+    pub old_resolver: bool,
 }
 
 /// The targets that share a name in one package, such as a library and its program.
@@ -235,6 +237,7 @@ pub fn project() -> Result<Project, String> {
         every_crate: vec!["--workspace".into()],
         usual: BTreeSet::new(),
         features: String::new(),
+        old_resolver: false,
     };
     let manifest = fs::read_to_string(project.root.join("Cargo.toml")).unwrap_or_default();
     if manifest.lines().any(|line| line.trim_start().starts_with("default-members")) {
@@ -246,6 +249,11 @@ pub fn project() -> Result<Project, String> {
         manifest.parent().unwrap_or(&manifest).to_path_buf()
     };
     let packages = all(&data["packages"]);
+    // Cargo's own choice, when the project makes none.
+    let root = packages.iter().find(|package| folder(package) == project.root);
+    let old = root.is_none_or(|root| ["2015", "2018"].contains(&text(&root["edition"]).as_str()));
+    let chosen = manifest.lines().find_map(|line| line.trim_start().strip_prefix("resolver"));
+    project.old_resolver = chosen.map_or(old, |line| line.contains("\"1\""));
     if project.every_crate[0] == "-p" {
         let chosen = packages.iter().filter(|package| project.every_crate.contains(&text(&package["id"])));
         project.usual = chosen.map(folder).collect();
