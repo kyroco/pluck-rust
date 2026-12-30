@@ -260,7 +260,11 @@ fn answers_from_the_map() {
     let other = Path::new(SHOP).join("other");
     fs::create_dir_all(other.join("src")).unwrap();
     fs::write(other.join("Cargo.toml"), "[package]\nname = \"other\"\nedition = \"2021\"\n").unwrap();
-    fs::write(other.join("src/lib.rs"), "pub fn far() {}\ncompile_error!(\"not here\");\n").unwrap();
+    fs::write(
+        other.join("src/lib.rs"),
+        "pub fn far() {}\npub fn refund() {}\ncompile_error!(\"not here\");\n",
+    )
+    .unwrap();
     let (members, fewer) =
         ("members = [\"bank\"]", "members = [\"bank\", \"other\"]\ndefault-members = [\".\"]");
     change("Cargo.toml", members, fewer);

@@ -82,7 +82,8 @@ pub fn from_map(project: &Project, asked: &str) -> Result<ExitCode, String> {
     functions.iter().for_each(|function| print!("{}", answer(project, function, &lines, &prints)));
     // The map has no function that no test calls, and one of those may be meant too.
     let whole = functions.contains(asked);
-    if known.is_none() && !whole && saved::written(project, last) > functions.len() {
+    let all_known = known.is_some() && !project.sets_default;
+    if !all_known && !whole && saved::written(project, last) > functions.len() {
         println!("\nThere may be another {last} that no test calls. To see it, ask for its whole name.");
     }
     Ok(if good { ExitCode::SUCCESS } else { ExitCode::FAILURE })
