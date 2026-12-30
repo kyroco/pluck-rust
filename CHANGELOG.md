@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 "Fandyr"
+
+There is no 0.5.0 for Rust. The number and name are again those of the [Pluck for Elixir](https://github.com/kyroco/pluck) that this version matches.
 
 - New: a saved map of what each test calls, in `target/pluck/map.jsonl`, with one line of JSON for each test file. It stays between runs, and has the format that Pluck for Elixir uses.
 - `cargo pluck callers` answers from the map. It runs only the test files that call the function and changed since, or whose code did, and it names other test files that may call the function by now. With no map yet it runs all the tests, as before, and saves one.
