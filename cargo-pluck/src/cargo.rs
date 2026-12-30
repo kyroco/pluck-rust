@@ -94,6 +94,11 @@ pub fn count(project: &Project, args: &[String]) -> Result<Found, String> {
     find(project, args, RUN)?.with_tests()
 }
 
+/// The same for the whole project.
+pub fn count_all(project: &Project) -> Result<Found, String> {
+    count(project, &project.every_crate())
+}
+
 /// The same for some test files of one package, which may have no tests left.
 pub fn count_again(
     project: &Project,
@@ -111,7 +116,21 @@ pub fn count_again(
 
 /// The project's functions, without running a test.
 pub fn names(project: &Project) -> Result<Found, String> {
-    find(project, &["--workspace".into()], NAMES)
+    find(project, &project.every_crate(), NAMES)
+}
+
+impl Project {
+    // Every crate, unless the project says which ones cargo takes when it isn't told. The others may
+    // be of a kind that can't be built here.
+    fn every_crate(&self) -> Vec<String> {
+        let manifest = fs::read_to_string(self.root.join("Cargo.toml")).unwrap_or_default();
+        let chosen = manifest.lines().any(|line| line.trim_start().starts_with("default-members"));
+        if chosen {
+            vec![]
+        } else {
+            vec!["--workspace".into()]
+        }
+    }
 }
 
 fn find(project: &Project, args: &[String], role: &str) -> Result<Found, String> {

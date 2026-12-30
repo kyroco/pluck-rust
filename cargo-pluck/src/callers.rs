@@ -45,7 +45,7 @@ pub fn from_map(project: &Project, asked: &str) -> Result<ExitCode, String> {
         Ok(Some(found))
     };
     if nothing {
-        let Some(found) = keep(cargo::count(project, &["--workspace".into()])?)? else {
+        let Some(found) = keep(cargo::count_all(project)?)? else {
             return Ok(ExitCode::FAILURE);
         };
         known = Some(found.map.functions);
