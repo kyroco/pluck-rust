@@ -299,9 +299,14 @@ fn answers_from_the_map() {
         assert!(said.contains("\n1 test calls bank::open.\n  bank/src/lib.rs tests::closes\n"), "{said}");
         change("bank/src/lib.rs", left, "");
     }
+    // With the newer one it makes no difference, so the map has no path that can go out of date.
+    change("Cargo.toml", "resolver = \"1\"\n", "");
+    fs::remove_file(MAP).unwrap();
+    pluck(&["itall", "--manifest-path", "bank/Cargo.toml", "--features", "extra"]);
+    let map = fs::read_to_string(MAP).unwrap();
+    assert!(map.contains("--features=extra") && !map.contains("--manifest-path"), "{map}");
     change("bank/src/lib.rs", closes, "");
     change("bank/Cargo.toml", "default = [\"extra\"]\nextra = []\ntill = []", "till = []");
-    change("Cargo.toml", "resolver = \"1\"\n", "");
     pluck(&["itall", "--workspace"]);
 
     // Options that no longer work are named, since they came from the map.
