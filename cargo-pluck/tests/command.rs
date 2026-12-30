@@ -226,7 +226,13 @@ fn answers_from_the_map() {
     let (_, said) = pluck(&["callers", "checkout::cancel"]);
     let both = "\n2 tests call shop::checkout::cancel. The map is current.\n  tests/wrong.rs idles\n  tests/wrong.rs waits\n";
     assert!(said.contains(both), "{said}");
-    // Without it, the answer says so.
+    // They are still there after a look at a branch that has no such feature.
+    change("Cargo.toml", "slow = []", "fast = []");
+    pluck(&["itall", "--workspace"]);
+    change("Cargo.toml", "fast = []", "slow = []");
+    let (_, said) = pluck(&["callers", "checkout::cancel"]);
+    assert!(said.contains(both), "{said}");
+    // Without a plain build, the answer says so.
     fs::remove_file(MAP).unwrap();
     pluck(&["itall", "--workspace", "--features", "slow"]);
     let (_, said) = pluck(&["callers", "checkout::cancel"]);
@@ -242,7 +248,7 @@ fn answers_from_the_map() {
     change("tests/wrong.rs", "fn sleeps()", "// Changed.\nfn sleeps()");
     let sleeps = "\n1 test calls shop::checkout::cancel. The map is current";
     let (_, said) = pluck(&["callers", "checkout::cancel"]);
-    let only = "\nSome test files were mapped only with `RUSTFLAGS='--cfg sleepy'`.";
+    let only = "\nSome test files were mapped only with `RUSTFLAGS='--cfg sleepy' cargo pluck itall`.";
     assert!(said.contains(sleeps) && !said.contains("is current.") && said.contains(only), "{said}");
     let (_, said) = pluck_with("--cfg sleepy", &["callers", "checkout::cancel"]);
     assert!(said.contains(&format!("{sleeps}.")) && started(&said).is_empty(), "{said}");
@@ -354,6 +360,11 @@ fn answers_from_the_map() {
     change("tests/wrong.rs", "fn pays_back()", "// Changed.\nfn pays_back()");
     let (good, said) = pluck(&["callers", "checkout::refund"]);
     assert!(!good && said.contains("--profile=ci") && said.contains("remove"), "{said}");
+    // The other builds of the file still answer.
+    assert!(
+        said.contains("\n  tests/wrong.rs pays_back (labeled)\n") && !said.contains("is current"),
+        "{said}"
+    );
     change("tests/wrong.rs", "// Changed.\n", "");
     fs::remove_file(MAP).unwrap();
     let (_, said) = pluck(&["callers", "checkout::refund"]);
@@ -430,6 +441,13 @@ fn answers_from_the_map() {
     let (_, said) = pluck(&["callers", "bank::take"]);
     assert!(said.contains("\n  bank/src/lib.rs tests::takes_no_more_than_there_is\n"), "{said}");
     change("bank/src/lib.rs", "// Changed.\n    ", "");
+    // What the answer advises brings it up to date.
+    pluck(&["itall", "-p", "bank"]);
+    let (_, said) = pluck(&["callers", "checkout::cancel"]);
+    assert!(!said.contains("bank/src/lib.rs"), "{said}");
+    // A word is for `cargo test`, which runs the tests with that name.
+    let (_, said) = pluck(&["callers", "checkout::refund", "empty_cart"]);
+    assert!(said.contains("0 tests call shop::checkout::refund"), "{said}");
     fs::remove_file(MAP).unwrap();
     let (_, said) = pluck(&["callers", "refund"]);
     assert!(said.contains("\n1 test calls shop::checkout::refund.\n"), "{said}");
