@@ -203,6 +203,32 @@ fn answers_from_the_map() {
     assert!(said.contains(&refunds.replace("wrong.rs refunds", "wrong.rs pays_back")), "{said}");
     assert_eq!(started(&said), ["tests/wrong.rs"], "{said}");
 
+    // The same for a test that only some builds have: it runs again as it was built.
+    change("Cargo.toml", "[workspace]", "[features]\nslow = []\n\n[workspace]");
+    let slow = "#[cfg(feature = \"slow\")]\n#[test]\nfn waits() {\n    checkout::cancel();\n}\n\n";
+    change("tests/wrong.rs", "#[checks(checkout::refund)]", &format!("{slow}#[checks(checkout::refund)]"));
+    pluck(&["itall", "--test", "wrong", "--features", "slow"]);
+    let waits = "\n1 test calls shop::checkout::cancel. The map is current.\n  tests/wrong.rs waits\n";
+    change("tests/wrong.rs", "fn waits()", "// Changed.\nfn waits()");
+    let (_, said) = pluck(&["callers", "checkout::cancel"]);
+    assert!(said.contains(waits), "{said}");
+    assert_eq!(started(&said), ["tests/wrong.rs"], "{said}");
+
+    // A run without the feature says nothing about it.
+    change("tests/wrong.rs", "// Changed.\n", "");
+    pluck(&["itall", "--test", "wrong"]);
+    let (_, said) = pluck(&["callers", "checkout::cancel"]);
+    assert!(said.contains(waits), "{said}");
+    assert_eq!(started(&said), ["tests/wrong.rs"], "{said}");
+
+    // It leaves the map when it is gone, and so does a feature that is.
+    change("tests/wrong.rs", slow, "");
+    let (_, said) = pluck(&["callers", "checkout::cancel"]);
+    assert!(said.contains("\n0 tests call shop::checkout::cancel. The map is current.\n"), "{said}");
+    change("Cargo.toml", "[features]\nslow = []\n\n", "");
+    let (_, said) = pluck(&["callers", "checkout::refund"]);
+    assert!(said.contains(&refunds.replace("wrong.rs refunds", "wrong.rs pays_back")), "{said}");
+
     // S4: a test file that did not call it changed, and does now.
     change(
         "tests/right.rs",
