@@ -1,7 +1,11 @@
 //! What cargo is asked to do: name the project, build its test programs, and start each of them
 //! through this program.
 
-use crate::{build::Package, map::Map, run};
+use crate::{
+    build::{is_setting, Package},
+    map::Map,
+    run,
+};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -185,7 +189,15 @@ fn find(project: &Project, args: &[String], role: &str, only: &str) -> Result<Fo
         let picks = ["--lib", "--bin", "--bins", "--test", "--tests", "--example", "--examples", "--bench"];
         picks.contains(&arg.split('=').next().unwrap_or(arg))
     });
+    // What was set outside the command when these were mapped comes first.
+    let set = args.iter().take_while(|arg| !only.is_empty() && !arg.starts_with('-')).count();
+    let (set, args) = args.split_at(set);
     let mut cargo = cargo();
+    if !only.is_empty() {
+        let ours = env::vars_os().map(|(name, _)| name);
+        ours.filter(|name| is_setting(&name.to_string_lossy())).for_each(|name| _ = cargo.env_remove(name));
+        cargo.envs(set.iter().filter_map(|word| word.split_once('=')));
+    }
     cargo
         .arg("--config")
         .arg(format!("target.'cfg(all())'.runner = [{:?}, {role:?}]", me()?.to_string_lossy()))
