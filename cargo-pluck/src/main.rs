@@ -1,5 +1,6 @@
 //! `cargo pluck` runs a project's tests and shows which function each one runs.
 
+mod build;
 mod callers;
 mod cargo;
 mod labels;
@@ -68,7 +69,7 @@ fn pluck_tests(args: &[String]) -> Result<ExitCode, String> {
         ("itall", _) => {
             let prints = saved::fingerprints(project);
             count_calls(project, rest, |map| {
-                saved::save(project, map, &prints)?;
+                saved::save(project, map, &prints, |folder| project.build(folder, rest))?;
                 itall(project, map)
             })
         }

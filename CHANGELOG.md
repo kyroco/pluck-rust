@@ -5,6 +5,7 @@
 - New: a saved map of what each test calls, in `target/pluck/map.jsonl`, with one line of JSON for each test file. It stays between runs, and has the format that Pluck for Elixir uses.
 - `cargo pluck callers` answers from the map. It runs only the test files that call the function and changed since, or whose code did, and it names other test files that may call the function by now. With no map yet it runs all the tests, as before, and saves one.
 - `cargo pluck itall` with some of the tests changes only their part of the map. It used to replace the whole map.
+- The map remembers the features, the profile and the target that each test was built with, and `callers` runs it again with the same ones.
 
 ## 0.4.0 "Dulcimer"
 

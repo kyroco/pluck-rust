@@ -48,7 +48,7 @@ pub struct Map {
 }
 
 impl Map {
-    pub fn read(folder: &Path, project: &Project) -> Result<Self, String> {
+    pub fn read(folder: &Path, project: &Project, asked: &[String], picked: bool) -> Result<Self, String> {
         let mut map = Map::default();
         let mut started: BTreeMap<String, usize> = BTreeMap::new();
         let ours = |name: &str| project.crates.contains(home(name)) && !in_tests(name);
@@ -95,7 +95,10 @@ impl Map {
         }
         // `--lib` leaves out the tests of a program with the library's name.
         for (file, left_out) in &mut map.programs {
-            *left_out |= project.programs.get(file).is_some_and(|program| started[file] < program.usual);
+            let Some(program) = project.programs.get(file) else { continue };
+            let on = project.enabled(&program.folder, asked.iter().map(String::as_str));
+            // Nobody knows whether one that did not start was not asked for, or lacks a feature.
+            *left_out |= started[file] < if picked { program.most() } else { program.usual(&on) };
         }
         map.tests.sort_by(|a, b| (&a.file, &a.name).cmp(&(&b.file, &b.name)));
         Ok(map)

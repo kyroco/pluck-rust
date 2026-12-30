@@ -20,11 +20,23 @@ use std::{
 /// Where the profile of a process goes when nobody wants it.
 pub const NOWHERE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
+/// The file with the programs to start, one on each line, when not all of them are wanted. Cargo
+/// can't be told to test the library of one package and still build it together with the others.
+pub fn only(folder: &Path) -> PathBuf {
+    folder.join("only").join("programs.txt")
+}
+
 /// Runs the tests of a program, or only lists them with their labels.
 ///
 /// Ends well even when a test failed, or cargo would add an error of its own for each program.
 /// What this writes down says which tests failed.
 pub fn program(folder: &Path, program: &str, args: &[String], list_only: bool) -> Result<ExitCode, String> {
+    let package = env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    let only = fs::read_to_string(only(folder)).unwrap_or_default();
+    let me = format!("{package}\t{}", target(program).replace('-', "_"));
+    if !only.is_empty() && !only.lines().any(|one| one == me) {
+        return Ok(ExitCode::SUCCESS);
+    }
     let (threads, args) = threads(args);
     let mine = folder.join(std::process::id().to_string());
     fs::create_dir_all(&mine).map_err(|why| format!("{}: {why}", mine.display()))?;
@@ -67,7 +79,6 @@ pub fn program(folder: &Path, program: &str, args: &[String], list_only: bool) -
         return Err(why);
     }
 
-    let package = env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
     let mut out = format!("P\t{package}\t{}\n", target(program));
     if some {
         out += "S\n";

@@ -203,6 +203,124 @@ fn answers_from_the_map() {
     assert!(said.contains(&refunds.replace("wrong.rs refunds", "wrong.rs pays_back")), "{said}");
     assert_eq!(started(&said), ["tests/wrong.rs"], "{said}");
 
+    // The same for a test that only some builds have: it runs again as it was built.
+    change("Cargo.toml", "[workspace]", "[features]\nslow = []\n\n[workspace]");
+    let slow = "#[cfg(feature = \"slow\")]\n#[test]\nfn waits() {\n    checkout::cancel();\n}\n\n";
+    change("tests/wrong.rs", "#[checks(checkout::refund)]", &format!("{slow}#[checks(checkout::refund)]"));
+    pluck(&["itall", "--workspace"]);
+    pluck(&["itall", "--test", "wrong", "--features", "slow"]);
+    let waits = "\n1 test calls shop::checkout::cancel. The map is current";
+    change("tests/wrong.rs", "fn waits()", "// Changed.\nfn waits()");
+    let (_, said) = pluck(&["callers", "checkout::cancel"]);
+    assert!(said.contains(waits) && said.contains("\n  tests/wrong.rs waits\n"), "{said}");
+    assert_eq!(started(&said), ["tests/wrong.rs"], "{said}");
+    // A plain build may have tests that this one hasn't.
+    assert!(
+        said.contains("\nSome test files were mapped only with `--package=shop --features=slow`."),
+        "{said}"
+    );
+
+    // A run without the feature says nothing about it.
+    change("tests/wrong.rs", "// Changed.\n", "");
+    let (_, said) = pluck(&["callers", "bank::open"]);
+    assert!(
+        said.contains("\nSome tests were mapped with `--package=shop --features=slow`, so run it"),
+        "{said}"
+    );
+    pluck(&["itall", "--test", "wrong"]);
+    let (_, said) = pluck(&["callers", "checkout::cancel"]);
+    assert!(said.contains(waits), "{said}");
+    assert_eq!(started(&said), ["tests/wrong.rs"], "{said}");
+
+    // It leaves the map when it is gone, and so does a feature that is.
+    change("tests/wrong.rs", slow, "");
+    let (_, said) = pluck(&["callers", "checkout::cancel"]);
+    assert!(said.contains("\n0 tests call shop::checkout::cancel. The map is current"), "{said}");
+    change("tests/wrong.rs", "#[checks(checkout::refund)]", &format!("{slow}#[checks(checkout::refund)]"));
+    change("Cargo.toml", "slow = []", "default = [\"slow\"]\nslow = []");
+    pluck(&["itall", "--workspace"]);
+    change("Cargo.toml", "default = [\"slow\"]\n", "");
+    let (_, said) = pluck(&["callers", "checkout::cancel"]);
+    assert!(said.contains("\n0 tests call shop::checkout::cancel.\n"), "{said}");
+    change("tests/wrong.rs", slow, "");
+
+    // So does a file that a plain build no longer has, and the answer says so.
+    let needs = "[[test]]\nname = \"wrong\"\nrequired-features = [\"slow\"]\n\n";
+    change("Cargo.toml", "[features]", &format!("{needs}[features]"));
+    let (_, said) = pluck(&["callers", "checkout::refund"]);
+    assert!(said.contains("\n0 tests call shop::checkout::refund.\n"), "{said}");
+    assert!(said.contains(" keeps them out of a plain build: tests/wrong.rs."), "{said}");
+    change("Cargo.toml", needs, "");
+    change("Cargo.toml", "[features]\nslow = []\n\n", "");
+
+    // Cargo shares the features of the crates that it builds together.
+    let (plain, extra) = ("{ path = \"bank\" }", "{ path = \"bank\", features = [\"extra\"] }");
+    change("Cargo.toml", plain, extra);
+    change("bank/Cargo.toml", "till = []", "till = []\nextra = []");
+    let closes =
+        "    #[cfg(feature = \"extra\")]\n    #[test]\n    fn closes() {\n        super::open(0);\n    }\n\n";
+    let takes = "    #[test]\n    fn takes_no_more";
+    change("bank/src/lib.rs", takes, &format!("{closes}{takes}"));
+    // It refuses the name of a test that lacks a feature, also in a crate that nobody asked about.
+    let same_name = Path::new(SHOP).join("bank/tests");
+    fs::create_dir(&same_name).unwrap();
+    fs::write(same_name.join("right.rs"), "").unwrap();
+    let needs = "\n[[test]]\nname = \"right\"\nrequired-features = [\"till\"]\n";
+    change("bank/Cargo.toml", "\n[[bin]]", &format!("{needs}\n[[bin]]"));
+    pluck(&["itall", "--workspace"]);
+    change("bank/src/lib.rs", "fn closes()", "// Changed.\n    fn closes()");
+    let (_, said) = pluck(&["callers", "bank::open"]);
+    assert!(said.contains("\n  bank/src/lib.rs tests::closes\n"), "{said}");
+    assert!(said.contains("\n  tests/right.rs an_empty_cart_costs_nothing\n"), "{said}");
+    // It has no tests, so once it has run there is nothing more to say about it.
+    assert!(said.contains(" keeps them out of a plain build: bank/tests/right.rs."), "{said}");
+    pluck(&["itall", "-p", "bank", "--features", "till"]);
+    let (_, said) = pluck(&["callers", "bank::open"]);
+    assert!(!said.contains(" keeps them out of a plain build"), "{said}");
+    fs::remove_dir_all(same_name).unwrap();
+    change("bank/Cargo.toml", needs, "");
+    change("bank/src/lib.rs", "// Changed.\n    ", "");
+    change("bank/src/lib.rs", closes, "");
+    change("bank/Cargo.toml", "\nextra = []", "");
+    change("Cargo.toml", extra, plain);
+
+    // With the older resolver, cargo uses these options for the package that it is started for.
+    change("Cargo.toml", "[workspace]\n", "[workspace]\nresolver = \"1\"\n");
+    change("bank/Cargo.toml", "till = []", "default = [\"extra\"]\nextra = []\ntill = []");
+    change("bank/src/lib.rs", takes, &format!("{closes}{takes}"));
+    for (asked, left) in [
+        (vec!["itall", "-p", "bank", "--no-default-features"], "// One.\n    "),
+        (vec!["itall", "--manifest-path", "bank/Cargo.toml", "--features", "extra"], "// Two.\n    "),
+    ] {
+        fs::remove_file(MAP).unwrap();
+        pluck(&asked);
+        change("bank/src/lib.rs", "fn closes()", &format!("{left}fn closes()"));
+        let (_, said) = pluck(&["callers", "bank::open"]);
+        assert!(said.contains("\n1 test calls bank::open.\n  bank/src/lib.rs tests::closes\n"), "{said}");
+        change("bank/src/lib.rs", left, "");
+    }
+    // With the newer one it makes no difference, so the map has no path that can go out of date.
+    change("Cargo.toml", "resolver = \"1\"\n", "");
+    fs::remove_file(MAP).unwrap();
+    pluck(&["itall", "--manifest-path", "bank/Cargo.toml", "--features", "extra"]);
+    let map = fs::read_to_string(MAP).unwrap();
+    assert!(map.contains("--features=extra") && !map.contains("--manifest-path"), "{map}");
+    change("bank/src/lib.rs", closes, "");
+    change("bank/Cargo.toml", "default = [\"extra\"]\nextra = []\ntill = []", "till = []");
+    pluck(&["itall", "--workspace"]);
+
+    // Options that no longer work are named, since they came from the map.
+    change("Cargo.toml", "[workspace]", "[profile.ci]\ninherits = \"dev\"\n\n[workspace]");
+    pluck(&["itall", "--test", "wrong", "--profile", "ci"]);
+    change("Cargo.toml", "[profile.ci]\ninherits = \"dev\"\n\n", "");
+    change("tests/wrong.rs", "fn pays_back()", "// Changed.\nfn pays_back()");
+    let (good, said) = pluck(&["callers", "checkout::refund"]);
+    assert!(!good && said.contains("--profile=ci") && said.contains("remove"), "{said}");
+    change("tests/wrong.rs", "// Changed.\n", "");
+    fs::remove_file(MAP).unwrap();
+    let (_, said) = pluck(&["callers", "checkout::refund"]);
+    assert!(said.contains(&refunds.replace("wrong.rs refunds", "wrong.rs pays_back")), "{said}");
+
     // S4: a test file that did not call it changed, and does now.
     change(
         "tests/right.rs",
@@ -267,13 +385,23 @@ fn answers_from_the_map() {
     .unwrap();
     let (members, fewer) =
         ("members = [\"bank\"]", "members = [\"bank\", \"other\"]\ndefault-members = [\".\"]");
+    // One that was mapped before it was left out keeps its tests.
+    pluck(&["itall", "--workspace"]);
     change("Cargo.toml", members, fewer);
+    change("bank/src/lib.rs", "fn takes_no_more", "// Changed.\n    fn takes_no_more");
+    let (_, said) = pluck(&["callers", "bank::take"]);
+    assert!(said.contains("\n  bank/src/lib.rs tests::takes_no_more_than_there_is\n"), "{said}");
+    change("bank/src/lib.rs", "// Changed.\n    ", "");
     fs::remove_file(MAP).unwrap();
     let (_, said) = pluck(&["callers", "refund"]);
     assert!(said.contains("\n1 test calls shop::checkout::refund.\n"), "{said}");
     assert!(said.contains("\nThere may be another refund, which is not in the map."), "{said}");
     assert!(said.contains(" may call it too: bank/src/lib.rs, other/src/lib.rs.\n"), "{said}");
     assert!(!said.contains("--workspace"), "{said}");
+    // A crate that is left out has no other plain build than its own.
+    pluck(&["itall", "-p", "bank"]);
+    let (_, said) = pluck(&["callers", "checkout::refund"]);
+    assert!(!said.contains("were mapped only with"), "{said}");
     let (good, said) = pluck(&["callers", "other::far"]);
     assert!(!good && said.contains("cargo pluck callers other::far -p"), "{said}");
     change("Cargo.toml", fewer, members);
