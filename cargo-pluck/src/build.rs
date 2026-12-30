@@ -70,9 +70,10 @@ impl Options {
     }
 
     fn write(self) -> String {
-        let words = self.words().into_iter().map(|word| word.replace('%', "%25").replace(' ', "%20"));
-        // Cargo parts the flags of `CARGO_ENCODED_RUSTFLAGS` with this.
-        words.map(|word| word.replace('\x1f', "%1f")).collect::<Vec<_>>().join(" ")
+        let plain = |c: &char| *c != '%' && *c != ' ' && !c.is_ascii_control();
+        let safe = |c: char| Some(c).filter(plain).map_or_else(|| format!("%{:02x}", c as u32), String::from);
+        let words = self.words().into_iter().map(|word| word.chars().map(safe).collect());
+        words.collect::<Vec<String>>().join(" ")
     }
 
     fn words(self) -> Vec<String> {
@@ -92,14 +93,25 @@ impl Options {
 
 /// The options of a build, each as cargo takes it.
 pub fn words(build: &str) -> Vec<String> {
-    let plain = |word: &str| word.replace("%1f", "\x1f").replace("%20", " ").replace("%25", "%");
-    build.split_whitespace().map(plain).collect()
+    let plain = |word: &str| {
+        let mut parts = word.split('%');
+        let mut out = parts.next().unwrap_or_default().to_string();
+        for part in parts {
+            let code = part.get(..2).and_then(|code| u8::from_str_radix(code, 16).ok());
+            out.extend(code.map(char::from));
+            out += part.get(2..).unwrap_or_default();
+        }
+        out
+    };
+    build.split(' ').filter(|word| !word.is_empty()).map(plain).collect()
 }
 
 /// A build as someone would type it: its options, or all of the command when something is set before it.
 pub fn shown(build: &str) -> String {
     let quoted = |word: String| match word.split_once('=') {
-        Some((option, value)) if value.contains([' ', '\x1f', '"']) => format!("{option}='{value}'"),
+        Some((option, value)) if value.contains(|c: char| c == ' ' || c == '"' || c.is_ascii_control()) => {
+            format!("{option}='{value}'")
+        }
         _ => word,
     };
     let (set, mut words): (Vec<_>, Vec<_>) =
@@ -108,6 +120,12 @@ pub fn shown(build: &str) -> String {
         words.splice(0..0, set.into_iter().chain(["cargo pluck itall".into()]));
     }
     words.join(" ")
+}
+
+/// Whether nothing but the choice of packages makes this another build than a plain one.
+pub fn is_choice(build: &str) -> bool {
+    let options = Options { workspace: false, manifest: None, ..Options::of(build) };
+    Options { packages: BTreeSet::new(), exclude: BTreeSet::new(), ..options }.words().is_empty()
 }
 
 /// Whether what has this name outside the command can change which tests there are.

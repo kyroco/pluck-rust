@@ -7,6 +7,7 @@
 //! `builds` has what each build found, when there was one with options of its own.
 
 use crate::{
+    build::is_choice,
     cargo::{Program, Project},
     map::{Map, Test},
 };
@@ -108,7 +109,7 @@ impl Line {
         // What was built with something that is gone runs with the rest of it, or as a plain build does.
         for (build, of) in &found.gone {
             let mut left = project.left(build);
-            if !left.contains("--features=") {
+            if is_choice(&left) {
                 if !found.builds.is_empty() {
                     continue;
                 }

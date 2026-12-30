@@ -56,7 +56,9 @@ pub fn from_map(project: &Project, asked: &str) -> Result<ExitCode, String> {
         };
         known = Some(found.map.functions);
     }
-    let (mut answers, mut broken) = (runs.is_empty(), false);
+    let is_current = |file: &&str| lines[*file].builds.values().any(|of| of.fingerprint == prints[*file]);
+    let mut answers = runs.is_empty() || runs.values().flatten().any(is_current);
+    let mut broken = false;
     for ((build, options), files) in &runs {
         let mut found = cargo::count_again(project, options, files)?;
         let folder = files.first().map(|file| &project.programs[*file].folder);
