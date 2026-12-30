@@ -262,7 +262,7 @@ It has one line of JSON for each test file, in the format that Pluck for Elixir 
 - `file` is the test program's own file. The unit tests of a library are all under its `src/lib.rs`, whatever file they are in.
 - `fingerprint` changes when the test file does, or code that its tests can run, or the features in a `Cargo.toml` of the project. It is empty when only some of the file's tests have run, or when one was left out and what it called is old.
 - `tests` has the functions that each test calls, in every crate of the project, and `labels` those that it names.
-- `builds` is there when some of the tests were built in another way than a plain run of the whole project builds them, such as with `--features=slow`. It has the tests of each build, and the fingerprint from when the file last ran whole with it. In a workspace with features it also says which packages were built together, because cargo shares features between them.
+- `builds` is there when some of the tests were built in another way than a plain run of the whole project builds them, such as with `--features=slow` or `RUSTFLAGS`. It has the fingerprint, the tests and the labels of each build, and the fields beside it hold them all together. In a workspace with features it also says which packages were built together, because cargo shares features between them.
 - `setup_all` is always empty. Rust has no such thing: what tests share, such as a `LazyLock`, runs again for each test that needs it, and counts for that test.
 
 The code that a test can run is its own crate, and your project's crates that this one depends on. A change to any `.rs` file in them makes the test file out of date, even a comment. So does a change to a file that tests share, such as `tests/common.rs` or `tests/common/mod.rs`. A change to anything else, such as a setting, a template, SQL or a new version of a dependency, doesn't show.
@@ -318,7 +318,7 @@ A label proves that a test runs the function. It doesn't prove that the test che
 
 - Plain `cargo test` only checks that the function exists. Run `cargo pluck` to check the labels.
 - Only your project's own functions can be followed and mapped.
-- A test that only some builds have, such as one that needs `--features`, is in the map when you ran `cargo pluck itall` with them. `callers` runs a test again with the features, the profile and the target that it was mapped with, and says so when a file was only mapped with some of these. It doesn't see what you set outside the command, such as `RUSTFLAGS`.
+- A test that only some builds have, such as one that needs `--features`, is in the map when you ran `cargo pluck itall` with them. `callers` runs a changed file again in each build that it was mapped with: the features, the profile, the target, and what was set in `RUSTFLAGS`, `CARGO_PROFILE_...` and the like. It says so when a file was not mapped with a plain build. To forget a build, delete `target/pluck/map.jsonl` and map again. A change to a setting in `.cargo/config.toml`, or to the version of Rust, isn't seen.
 - A label names a function, and not the values it was called with.
 - A test in `tests/` can't name a function of a program, because Rust doesn't let it see one. It can name those of a library.
 - A process that is killed or aborts writes nothing down, so what it ran doesn't count.

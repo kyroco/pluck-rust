@@ -1,8 +1,8 @@
 //! How cargo was told to build the tests: which crates together, and the features, the profile and
 //! the target. Some tests are only there in some builds.
 //!
-//! A build is written as the options that give it again. Nothing is written for a plain build of the
-//! whole project.
+//! A build is written as the options that give it again, with a space inside one as `%20`. Nothing is
+//! written for a plain build of the whole project.
 
 use crate::cargo::Project;
 use std::{
@@ -33,6 +33,8 @@ struct Options {
     manifest: Option<String>,
     // The profile and the target, as they are to be written.
     other: BTreeSet<String>,
+    // The settings from outside the command, such as `RUSTFLAGS=--cfg slow`.
+    env: BTreeSet<String>,
 }
 
 impl Options {
@@ -56,17 +58,26 @@ impl Options {
                 "--manifest-path" => found.manifest = Some(value()),
                 "--release" => _ = found.other.insert("--release".into()),
                 "--profile" | "--target" => _ = found.other.insert(format!("{option}={}", value())),
+                _ if is_setting(option) => _ = found.env.insert(word.into()),
                 _ => {}
             }
         }
         found
     }
 
+    fn of(build: &str) -> Self {
+        Self::read(words(build).iter().map(String::as_str))
+    }
+
     fn write(self) -> String {
-        let mut words = vec![];
-        words.extend(
-            self.manifest.map(|manifest| format!("--manifest-path={}", manifest.replace(' ', "%20"))),
-        );
+        let words = self.words().into_iter().map(|word| word.replace('%', "%25").replace(' ', "%20"));
+        // Cargo parts the flags of `CARGO_ENCODED_RUSTFLAGS` with this.
+        words.map(|word| word.replace('\x1f', "%1f")).collect::<Vec<_>>().join(" ")
+    }
+
+    fn words(self) -> Vec<String> {
+        let mut words: Vec<_> = self.env.into_iter().collect();
+        words.extend(self.manifest.map(|manifest| format!("--manifest-path={manifest}")));
         words.extend(self.workspace.then(|| "--workspace".to_string()));
         words.extend(self.exclude.iter().map(|name| format!("--exclude={name}")));
         words.extend(self.packages.iter().map(|name| format!("--package={name}")));
@@ -75,8 +86,36 @@ impl Options {
         let features: Vec<_> = self.features.into_iter().collect();
         words.extend((!features.is_empty()).then(|| format!("--features={}", features.join(","))));
         words.extend(self.other);
-        words.join(" ")
+        words
     }
+}
+
+/// The options of a build, each as cargo takes it.
+pub fn words(build: &str) -> Vec<String> {
+    let plain = |word: &str| word.replace("%1f", "\x1f").replace("%20", " ").replace("%25", "%");
+    build.split_whitespace().map(plain).collect()
+}
+
+/// A build as someone would type it.
+pub fn shown(build: &str) -> String {
+    let quoted = |word: String| match word.split_once('=') {
+        Some((option, value)) if value.contains([' ', '\x1f', '"']) => format!("{option}='{value}'"),
+        _ => word,
+    };
+    words(build).into_iter().map(quoted).collect::<Vec<_>>().join(" ")
+}
+
+/// Whether what has this name outside the command can change which tests there are.
+pub fn is_setting(name: &str) -> bool {
+    ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "CARGO_BUILD_TARGET"].contains(&name)
+        || name.starts_with("CARGO_PROFILE_")
+        || (name.starts_with("CARGO_TARGET_") && name.ends_with("_RUSTFLAGS"))
+}
+
+fn settings() -> BTreeSet<String> {
+    let all = env::vars_os().filter_map(|(name, value)| Some((name.into_string().ok()?, value)));
+    let ours = all.filter(|(name, value)| is_setting(name) && !value.is_empty());
+    ours.map(|(name, value)| format!("{name}={}", value.to_string_lossy())).collect()
 }
 
 // The long name of an option, and its value when that is in the same word.
@@ -98,6 +137,7 @@ impl Project {
     /// How a run with these options built the tests of the package in this folder.
     pub fn build(&self, folder: &Path, asked: &[String]) -> String {
         let mut options = Options::read(asked.iter().map(String::as_str));
+        options.env = settings();
         let here = self.here(options.manifest.as_deref()).filter(|here| **here != self.root);
         // With the older resolver, cargo uses these options for this package and no other.
         let given = options.all_features || options.no_default || !options.features.is_empty();
@@ -114,8 +154,7 @@ impl Project {
             options.packages.extend(package.map(|package| package.name.clone()));
         }
         if !self.has_features(folder) {
-            let plain = self.plain(folder);
-            options = Options { other: options.other, ..Options::read([plain.as_str()]) };
+            options = Options { other: options.other, ..Options::of(&self.plain(folder)) };
         }
         options.write()
     }
@@ -147,7 +186,7 @@ impl Project {
     /// also shares those of the crates that they depend on.
     pub fn again_with_all(&self, folder: &Path, build: &str) -> Vec<String> {
         let mut packages = self.every_crate.clone();
-        if !self.plain(folder).is_empty() {
+        if self.is_extra(folder) {
             packages.extend(["-p".into(), self.packages[folder].id.clone()]);
         }
         self.with(packages, build)
@@ -155,14 +194,15 @@ impl Project {
 
     // A build says itself which packages it had, unless these are all.
     fn with(&self, packages: Vec<String>, build: &str) -> Vec<String> {
-        let mut options = Options::read(build.split_whitespace());
-        let own = options.manifest.take().map(|manifest| self.root.join(manifest.replace("%20", " ")));
+        let mut options = Options::of(build);
+        let own = options.manifest.take().map(|manifest| self.root.join(manifest));
         let manifest = own.filter(|own| own.exists()).unwrap_or_else(|| self.root.join("Cargo.toml"));
-        let mut words = vec!["--manifest-path".into(), manifest.to_string_lossy().into()];
+        let mut words: Vec<_> = std::mem::take(&mut options.env).into_iter().collect();
+        words.extend(["--manifest-path".into(), manifest.to_string_lossy().into()]);
         if !options.workspace && options.packages.is_empty() {
             words.extend(packages);
         }
-        words.extend(options.write().split_whitespace().map(String::from));
+        words.extend(options.words());
         words
     }
 
@@ -182,18 +222,25 @@ impl Project {
         self.with_what_it_needs(folder).iter().any(|folder| !self.packages[folder].features.is_empty())
     }
 
-    /// How a plain run builds the package in this folder.
+    /// How a plain run builds the package in this folder, for whoever asks now.
     pub fn plain(&self, folder: &Path) -> String {
-        if self.usual.is_empty() || self.usual.contains(folder) {
-            String::new()
-        } else {
-            format!("--package={}", self.packages[folder].name)
-        }
+        let package = self.is_extra(folder).then(|| self.packages[folder].name.clone());
+        Options { env: settings(), packages: package.into_iter().collect(), ..Options::default() }.write()
+    }
+
+    /// Whether this is such a build. One of the whole project had this package too.
+    pub fn is_plain(&self, folder: &Path, build: &str) -> bool {
+        build == self.plain(folder) || build == Options { env: settings(), ..Options::default() }.write()
+    }
+
+    // Whether cargo leaves the package out unless it is named.
+    fn is_extra(&self, folder: &Path) -> bool {
+        !self.usual.is_empty() && !self.usual.contains(folder)
     }
 
     /// Whether the project still has the packages and the features of this build.
     pub fn has(&self, build: &str) -> bool {
-        let options = Options::read(build.split_whitespace());
+        let options = Options::of(build);
         let named = |name: &str| self.packages.values().find(|package| package.name == name);
         // A package can also be named by an address or with a version, which cargo looks into.
         let is_name = |name: &str| !name.contains(['/', '@', '#', '*', '?', '[']);

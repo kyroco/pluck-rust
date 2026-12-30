@@ -4,7 +4,7 @@
 //! `labels` holds the functions that each test names. Rust has no `setup_all`, so that list is
 //! empty. A line whose fingerprint is empty holds only a part of what its file calls,
 //! or some that is old. Some tests are only there in some builds, such as those of a feature, so
-//! `builds` says how each was built last, when that was with options of its own.
+//! `builds` has what each build found, when there was one with options of its own.
 
 use crate::{
     cargo::{Program, Project},
@@ -18,11 +18,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Default)]
+/// What each build of a test file found.
 pub struct Line {
+    pub builds: BTreeMap<String, Found>,
+}
+
+#[derive(Default)]
+pub struct Found {
+    /// That of the last run of the whole file.
     pub fingerprint: String,
-    /// The fingerprint of the last run of the whole file with each build.
-    pub builds: BTreeMap<String, String>,
     pub tests: BTreeMap<String, Calls>,
 }
 
@@ -30,10 +34,33 @@ pub struct Line {
 pub struct Calls {
     pub functions: BTreeSet<String>,
     pub labels: BTreeSet<String>,
-    pub build: String,
 }
 
 pub type Lines = BTreeMap<String, Line>;
+
+impl Found {
+    fn read(of: &Value) -> Option<Self> {
+        let names = |list: &Value| -> BTreeSet<String> {
+            let names = list.as_array().into_iter().flatten().filter_map(Value::as_str);
+            names.map(String::from).collect()
+        };
+        let tests = of["tests"].as_object()?.iter().map(|(test, functions)| {
+            (test.clone(), Calls { functions: names(functions), labels: names(&of["labels"][test]) })
+        });
+        Some(Self { fingerprint: of["fingerprint"].as_str()?.into(), tests: tests.collect() })
+    }
+
+    fn write(&self) -> Value {
+        let tests: BTreeMap<_, _> = self.tests.iter().map(|(test, calls)| (test, &calls.functions)).collect();
+        let labels = self.tests.iter().filter(|(_, calls)| !calls.labels.is_empty());
+        let labels: BTreeMap<_, _> = labels.map(|(test, calls)| (test, &calls.labels)).collect();
+        let mut of = json!({"fingerprint": self.fingerprint, "tests": tests});
+        if !labels.is_empty() {
+            of["labels"] = json!(labels);
+        }
+        of
+    }
+}
 
 impl Line {
     pub fn calls(&self, function: &str) -> bool {
@@ -41,65 +68,54 @@ impl Line {
     }
 
     pub fn functions(&self) -> impl Iterator<Item = &String> {
-        self.tests.values().flat_map(|test| &test.functions)
+        self.builds.values().flat_map(|of| of.tests.values()).flat_map(|test| &test.functions)
+    }
+
+    pub fn is_current(&self, print: &str) -> bool {
+        self.builds.values().all(|of| of.fingerprint == print)
+    }
+
+    // What all the builds found together.
+    fn whole(&self) -> Found {
+        let mut whole = Found::default();
+        for (test, calls) in self.builds.values().flat_map(|of| &of.tests) {
+            let both = whole.tests.entry(test.clone()).or_default();
+            both.functions.extend(calls.functions.iter().cloned());
+            both.labels.extend(calls.labels.iter().cloned());
+        }
+        let first = self.builds.values().next().map(|of| of.fingerprint.clone());
+        whole.fingerprint = first.filter(|print| self.is_current(print)).unwrap_or_default();
+        whole
     }
 
     fn read(line: &str, project: &Project) -> Option<(String, Self)> {
         let line: Value = serde_json::from_str(line).ok()?;
-        let names = |list: &Value| -> BTreeSet<String> {
-            list.as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|name| Some(name.as_str()?.to_string()))
-                .collect()
-        };
         let file = line["file"].as_str()?.to_string();
-        project.programs.get(&file)?;
-        let tests = line["tests"].as_object()?.iter().map(|(test, functions)| {
-            let (functions, labels) = (names(functions), names(&line["labels"][test]));
-            (test.clone(), Calls { functions, labels, build: String::new() })
-        });
-        let mut tests: BTreeMap<_, _> = tests.collect();
-        let mut fingerprint = line["fingerprint"].as_str()?.to_string();
+        let folder = &project.programs.get(&file)?.folder;
+        let Some(written) = line["builds"].as_object() else {
+            return Some((file, Self { builds: BTreeMap::from([(String::new(), Found::read(&line)?)]) }));
+        };
         let mut builds = BTreeMap::new();
-        for (written, of) in line["builds"].as_object().into_iter().flatten() {
-            // What was built with something that is gone runs as a plain build does.
-            let there = project.has(written);
-            let build = if there { written.clone() } else { String::new() };
-            let print = if there { of["fingerprint"].as_str()? } else { "" };
-            if !there {
-                fingerprint.clear();
-            }
-            for name in names(&of["tests"]) {
-                tests.get_mut(&name)?.build.clone_from(&build);
-            }
-            let both = builds.entry(build).or_insert_with(|| print.to_string());
-            if both != print {
-                both.clear();
+        for (build, of) in written {
+            builds.insert(build.clone(), Found::read(of)?);
+        }
+        // What was built with something that is gone runs as a plain build does.
+        let gone: Vec<_> = builds.keys().filter(|build| !project.has(build)).cloned().collect();
+        for build in gone {
+            let of = builds.remove(&build)?;
+            if builds.is_empty() {
+                builds.insert(project.plain(folder), Found { fingerprint: String::new(), ..of });
             }
         }
-        if builds.is_empty() {
-            builds.insert(String::new(), fingerprint.clone());
-        }
-        Some((file, Self { fingerprint, builds, tests }))
+        Some((file, Self { builds }))
     }
 
     fn write(&self, file: &str) -> String {
-        let tests: BTreeMap<_, _> = self.tests.iter().map(|(test, calls)| (test, &calls.functions)).collect();
-        let labels = self.tests.iter().filter(|(_, calls)| !calls.labels.is_empty());
-        let labels: BTreeMap<_, _> = labels.map(|(test, calls)| (test, &calls.labels)).collect();
-        let mut line =
-            json!({"file": file, "fingerprint": self.fingerprint, "setup_all": [], "tests": tests});
-        if !labels.is_empty() {
-            line["labels"] = json!(labels);
-        }
+        let mut line = self.whole().write();
+        line["file"] = json!(file);
+        line["setup_all"] = json!([]);
         if self.builds.keys().any(|build| !build.is_empty()) {
-            let of = |(build, print): (&String, &String)| {
-                let tests = self.tests.iter().filter(|(_, calls)| calls.build == *build);
-                let tests: Vec<_> = tests.map(|(test, _)| test).collect();
-                (build.clone(), json!({"fingerprint": print, "tests": tests}))
-            };
-            line["builds"] = self.builds.iter().map(of).collect();
+            line["builds"] = self.builds.iter().map(|(build, of)| (build.clone(), of.write())).collect();
         }
         format!("{line}\n")
     }
@@ -107,9 +123,12 @@ impl Line {
 
 /// The tests that call a function, each as a line to show.
 pub fn tests(lines: &Lines, function: &str) -> Vec<String> {
-    let tests = lines.iter().flat_map(|(file, line)| line.tests.iter().map(move |test| (file, test)));
-    let calls = tests.filter(|(_, (_, calls))| calls.functions.contains(function));
-    calls.map(|(file, (test, calls))| shown(file, test, calls.labels.contains(function))).collect()
+    let mut found = vec![];
+    for (file, line) in lines.iter().filter(|(_, line)| line.calls(function)) {
+        let tests = line.whole().tests.into_iter().filter(|(_, calls)| calls.functions.contains(function));
+        found.extend(tests.map(|(test, calls)| shown(file, &test, calls.labels.contains(function))));
+    }
+    found
 }
 
 pub fn shown(file: &str, test: &str, labeled: bool) -> String {
@@ -138,30 +157,25 @@ pub fn save(
     for (file, left_out) in &map.programs {
         let Some(print) = prints.get(file) else { continue };
         let build = build(&project.programs[file].folder);
-        let mut line = lines.remove(file).unwrap_or_default();
-        let current = line.builds.get(&build) == Some(print);
+        let line = lines.entry(file.clone()).or_insert_with(|| Line { builds: BTreeMap::new() });
+        let found = line.builds.entry(build).or_default();
         let (ignored, ran): (Vec<&Test>, _) =
             map.tests.iter().filter(|test| test.file == *file).partition(|test| test.result == "ignored");
-        // What a test that was left out called stays, and is as current as it was. So does a test
-        // that this build may not have.
-        line.tests.retain(|name, calls| {
+        // What a test that was left out called stays, and is as current as it was.
+        found.tests.retain(|name, _| {
             let is_ignored = ignored.iter().any(|test| test.name == *name);
-            !ran.iter().any(|test| test.name == *name) && (*left_out || is_ignored || calls.build != build)
+            !ran.iter().any(|test| test.name == *name) && (*left_out || is_ignored)
         });
-        let whole = !*left_out && line.tests.values().all(|calls| calls.build != build);
-        line.builds.insert(build.clone(), if current || whole { print.clone() } else { String::new() });
+        if found.fingerprint != *print {
+            let whole = !*left_out && found.tests.is_empty();
+            found.fingerprint = if whole { print.clone() } else { String::new() };
+        }
         for test in ran {
             // A library and a program of one name can each have a test of the same name.
-            let calls = line.tests.entry(test.name.clone()).or_default();
+            let calls = found.tests.entry(test.name.clone()).or_default();
             calls.functions.extend(test.calls.iter().cloned());
             calls.labels.extend(test.labels.iter().map(|label| label.function.clone()));
-            calls.build.clone_from(&build);
         }
-        let Line { builds, tests, .. } = &mut line;
-        builds.retain(|one, _| *one == build || tests.values().any(|calls| calls.build == *one));
-        let all_current = builds.values().all(|one| one == print);
-        line.fingerprint = if all_current { print.clone() } else { String::new() };
-        lines.insert(file.clone(), line);
     }
     let text: String = lines.iter().map(|(file, line)| line.write(file)).collect();
     // Another run may read the map meanwhile, so it changes in one step.

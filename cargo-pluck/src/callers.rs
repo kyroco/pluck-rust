@@ -2,6 +2,7 @@
 //! of date run again.
 
 use crate::{
+    build,
     cargo::{self, Found, Program, Project},
     count,
     map::named,
@@ -20,14 +21,14 @@ pub fn from_map(project: &Project, asked: &str) -> Result<ExitCode, String> {
     let mut prints = saved::fingerprints(project);
     let mut lines = saved::read(project);
     let mut known = None;
-    let mut good = true;
+    let (mut good, mut said) = (true, BTreeSet::new());
 
     // What cargo is to run again: the test files of each build, with the options that give it.
     let mut runs: BTreeMap<(&str, Vec<String>), BTreeSet<&str>> = BTreeMap::new();
     let functions = called(&lines, asked);
     for (file, line) in &lines {
-        if line.fingerprint != prints[file] && functions.iter().any(|name| line.calls(name)) {
-            for (build, _) in line.builds.iter().filter(|(_, print)| **print != prints[file]) {
+        if functions.iter().any(|name| line.calls(name)) {
+            for (build, _) in line.builds.iter().filter(|(_, of)| of.fingerprint != prints[file]) {
                 let options = project.again(&project.programs[file].folder, build);
                 runs.entry((build, options)).or_default().insert(file);
             }
@@ -39,13 +40,18 @@ pub fn from_map(project: &Project, asked: &str) -> Result<ExitCode, String> {
             return Ok(None);
         }
         let wrong = wrong(&found.map);
-        print!("{wrong}");
+        // A file that runs once for each build says the same each time.
+        if said.insert(wrong.clone()) {
+            print!("{wrong}");
+        }
         good &= wrong.is_empty() && found.map.tests.iter().all(|test| test.result != "failed");
         saved::save(project, &found.map, &prints, |_| build.into())?;
         Ok(Some(found))
     };
     if nothing {
-        let Some(found) = keep(cargo::count_all(project)?, "")? else {
+        // Every crate that a plain run has is there, each in the plain build of whoever asks.
+        let folder = project.usual.first().unwrap_or(&project.root);
+        let Some(found) = keep(cargo::count_all(project)?, &project.plain(folder))? else {
             return Ok(ExitCode::FAILURE);
         };
         known = Some(found.map.functions);
@@ -61,8 +67,9 @@ pub fn from_map(project: &Project, asked: &str) -> Result<ExitCode, String> {
         if keep(found, build)?.is_none() {
             if !build.is_empty() {
                 eprintln!(
-                    "\nThese ran with the options that they were mapped with: {build}\nIf those no longer \
+                    "\nThese ran with the options that they were mapped with: {}\nIf those no longer \
                      work, remove {} and ask again.",
+                    build::shown(build),
                     saved::path(project).display()
                 );
             }
@@ -111,12 +118,13 @@ fn called<'a>(lines: &'a Lines, asked: &str) -> BTreeSet<&'a str> {
 
 fn answer(project: &Project, function: &str, lines: &Lines, prints: &BTreeMap<String, String>) -> String {
     let (mut old, mut changed, mut code, mut unknown) = (vec![], vec![], vec![], vec![]);
-    for (file, line) in lines.iter().filter(|(file, line)| line.fingerprint != prints[*file]) {
+    for (file, line) in lines.iter().filter(|(file, line)| !line.is_current(&prints[*file])) {
+        let mut made = line.builds.values().map(|of| of.fingerprint.as_str());
         let group = if line.calls(function) {
             &mut old
-        } else if line.fingerprint.is_empty() {
+        } else if made.clone().any(str::is_empty) {
             &mut unknown
-        } else if saved::same_file(&line.fingerprint, &prints[file]) {
+        } else if made.all(|print| saved::same_file(print, &prints[file])) {
             &mut code
         } else {
             &mut changed
@@ -146,24 +154,32 @@ fn answer(project: &Project, function: &str, lines: &Lines, prints: &BTreeMap<St
         (_, 1) => ("`cargo pluck itall`", "the whole map"),
         _ => ("`cargo pluck itall --workspace`", "the whole map"),
     };
+    // The builds that a plain run doesn't bring up to date, of the files that are wanted.
     let builds = |wanted: &dyn Fn(&str, &saved::Line) -> bool| {
-        let lines = lines.iter().filter(|(file, line)| wanted(file, line));
-        let builds: BTreeSet<_> = lines.flat_map(|(_, line)| line.builds.keys()).collect();
-        let builds = builds.into_iter().filter(|build| !build.is_empty());
-        builds.map(|build| format!("`{build}`")).collect::<Vec<_>>().join(" or ")
+        let mut builds = BTreeSet::new();
+        for (file, line) in lines.iter().filter(|(file, line)| wanted(file, line)) {
+            let folder = &project.programs[file].folder;
+            builds.extend(line.builds.keys().filter(|build| !project.is_plain(folder, build)));
+        }
+        let shown = |build: &String| match build::shown(build) {
+            plain if plain.is_empty() => "no options".into(),
+            shown => format!("`{shown}`"),
+        };
+        builds.into_iter().map(shown).collect::<Vec<_>>().join(" or ")
     };
     // A plain build may have tests that no other has.
     let other = builds(&|file, line| {
         let program = &project.programs[file];
-        is_usual(program) && !line.builds.contains_key(&project.plain(&program.folder))
+        is_usual(program) && !line.builds.keys().any(|build| project.is_plain(&program.folder, build))
     });
     // These are not in a plain build at all.
     let needing = project.programs.iter().filter(|(file, program)| {
         // One that ran may have no tests.
         let ran = lines.get(*file).is_some_and(|line| {
-            let mut builds = line.builds.keys().map(|build| build.split_whitespace());
-            !line.tests.is_empty()
-                || builds.any(|build| program.usual(&project.enabled(&program.folder, build)) > 0)
+            let on = |build: &String| {
+                project.enabled(&program.folder, build::words(build).iter().map(String::as_str))
+            };
+            line.builds.iter().any(|(build, of)| !of.tests.is_empty() || program.usual(&on(build)) > 0)
         });
         program.most() > 0 && !is_usual(program) && !ran
     });
@@ -175,7 +191,7 @@ fn answer(project: &Project, function: &str, lines: &Lines, prints: &BTreeMap<St
     };
     if !doubts.is_empty() {
         doubts.push(format!("{all} brings {what} up to date."));
-        let stale = builds(&|file, line| line.fingerprint != prints[file]);
+        let stale = builds(&|file, line| !line.is_current(&prints[file]));
         if !stale.is_empty() {
             doubts.push(format!(
                 "Some tests were mapped with {stale}, so run it with that too, at the top of the project."

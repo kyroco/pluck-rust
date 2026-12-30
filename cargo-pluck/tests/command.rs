@@ -275,6 +275,7 @@ fn answers_from_the_map() {
     assert!(said.contains("\n0 tests call shop::checkout::cancel. The map is current"), "{said}");
     change("tests/wrong.rs", "#[checks(checkout::refund)]", &format!("{slow}#[checks(checkout::refund)]"));
     change("Cargo.toml", "slow = []", "default = [\"slow\"]\nslow = []");
+    fs::remove_file(MAP).unwrap();
     pluck(&["itall", "--workspace"]);
     change("Cargo.toml", "default = [\"slow\"]\n", "");
     let (_, said) = pluck(&["callers", "checkout::cancel"]);
